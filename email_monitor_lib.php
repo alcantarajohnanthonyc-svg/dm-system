@@ -83,15 +83,15 @@ class EmonImap {
         }
         if (!is_resource($this->s)) throw new Exception('Cannot connect to the mail server (' . $errstr . ')');
         stream_set_timeout($this->s, 40);
-        $greet = (string)fgets($this->s, 4096);
+        $greet = (string)@fgets($this->s, 4096);
         if (stripos($greet, 'OK') === false) throw new Exception('Mail server did not accept the connection: ' . trim($greet));
     }
 
     private function cmd($cmd) {
         $t = 'A' . (++$this->tag);
-        fwrite($this->s, $t . ' ' . $cmd . "\r\n");
+        @fwrite($this->s, $t . ' ' . $cmd . "\r\n");
         $text = ''; $lits = array(); $status = 'BAD'; $tail = '';
-        while (($line = fgets($this->s, 8192)) !== false) {
+        while (($line = @fgets($this->s, 8192)) !== false) {
             if (strncmp($line, $t . ' ', strlen($t) + 1) === 0) {
                 if (preg_match('/^' . $t . ' (OK|NO|BAD)\b(.*)$/s', $line, $m)) { $status = $m[1]; $tail = trim($m[2]); }
                 break;
@@ -100,7 +100,7 @@ class EmonImap {
             if (preg_match('/\{(\d+)\}\r?\n$/', $line, $m)) {          // a literal follows: read exactly N bytes
                 $n = (int)$m[1]; $data = '';
                 while (strlen($data) < $n) {
-                    $chunk = fread($this->s, $n - strlen($data));
+                    $chunk = @fread($this->s, $n - strlen($data));
                     if ($chunk === false || $chunk === '') break;
                     $data .= $chunk;
                 }

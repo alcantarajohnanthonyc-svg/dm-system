@@ -10,22 +10,37 @@ $role = isset($_SESSION['role']) ? $_SESSION['role'] : '';
 if (!in_array($role, array('superadmin', 'admin'), true)) { http_response_code(403); exit('Access denied.'); }
 
 $pdo = $conn;
-$schema_ok = emon_ensure_schema($pdo);
 
-// ------------------------------------------------------------------ AJAX actions
-if (isset($_GET['action']) && $_GET['action'] === 'check_bounces' && $_SERVER['REQUEST_METHOD'] === 'POST') {
-    header('Content-Type: application/json');
-    set_time_limit(180);
-    session_write_close();
-    echo json_encode(emon_check_bounces($pdo));
-    exit;
-}
-if (isset($_GET['action']) && $_GET['action'] === 'test_connection' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+// ------------------------------------------------------------------ AJAX actions (handled first; always answers with clean JSON)
+if (isset($_GET['action']) && $_SERVER['REQUEST_METHOD'] === 'POST'
+    && in_array($_GET['action'], array('check_bounces', 'test_connection', 'set_hours'), true)) {
+    @ini_set('display_errors', '0');                 // a PHP warning must never get mixed into the JSON
+    while (ob_get_level() > 0) { ob_end_clean(); }   // drop anything the included files may have printed
     header('Content-Type: application/json');
     session_write_close();
-    echo json_encode(emon_test_connection());
+    try {
+        if ($_GET['action'] === 'check_bounces') {
+            set_time_limit(180);
+            $reply = emon_check_bounces($pdo);
+        } elseif ($_GET['action'] === 'set_hours') {
+            $h = isset($_POST['hours']) ? (int)$_POST['hours'] : 0;
+            if (in_array($h, array(1, 2, 4, 6, 12, 24, 48), true)) {
+                emon_state_set('delivered_hours', $h);
+                $reply = array('ok' => true, 'message' => 'Saved.');
+            } else {
+                $reply = array('ok' => false, 'message' => 'Invalid value.');
+            }
+        } else {
+            $reply = emon_test_connection();
+        }
+    } catch (Throwable $e) {
+        $reply = array('ok' => false, 'message' => 'Server error: ' . $e->getMessage() . ' (' . basename($e->getFile()) . ':' . $e->getLine() . ')');
+    }
+    echo json_encode($reply);
     exit;
 }
+
+$schema_ok = emon_ensure_schema($pdo);
 
 // ------------------------------------------------------------------ filters
 function em_date($v, $default) { return (is_string($v) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $v)) ? $v : $default; }
@@ -38,7 +53,9 @@ $q    = isset($_GET['q']) ? trim($_GET['q']) : '';
 $page = max(1, isset($_GET['page']) ? (int)$_GET['page'] : 1);
 $per  = 25;
 
-$hrs = defined('DELIVERED_AFTER_HOURS') ? max(1, (int)DELIVERED_AFTER_HOURS) : 48;
+$saved_hrs = (int)emon_state_get('delivered_hours', 0);
+$hrs = ($saved_hrs > 0) ? $saved_hrs : (defined('DELIVERED_AFTER_HOURS') ? max(1, (int)DELIVERED_AFTER_HOURS) : 48);
+$auto_min = defined('EMON_AUTO_CHECK_MINUTES') ? (int)EMON_AUTO_CHECK_MINUTES : 10;   // 0 = never check automatically
 $eff = "CASE
             WHEN delivery_status = 'BOUNCED' THEN 'BOUNCED'
             WHEN delivery_status = 'DELAYED' THEN 'DELAYED'
@@ -103,7 +120,7 @@ function em_url($over = array()) {
 }
 $chips = array(
     'SENT'      => array('Sent', 'la-paper-plane', 'Accepted by Google. Waiting to see if it bounces.', 'em-blue'),
-    'DELIVERED' => array('Delivered', 'la-check-circle', 'Accepted by Google and no bounce came back after ' . $hrs . ' hours.', 'em-green'),
+    'DELIVERED' => array('Delivered', 'la-check-circle', 'Accepted by Google and no bounce for ' . $hrs . ' hour(s). A late failure notice can still change it.', 'em-green'),
     'BOUNCED'   => array('Bounced', 'la-undo-alt', 'The email came back: wrong address, mailbox full, blocked, etc.', 'em-red'),
     'DELAYED'   => array('Delayed', 'la-hourglass-half', 'Could not be delivered yet. Google is still retrying.', 'em-amber'),
     'REJECTED'  => array('Not sent', 'la-ban', 'Never accepted by the mail server (no email address, SMTP error, ...).', 'em-gray'),
@@ -120,12 +137,16 @@ ob_start();
 .em-btn-go { color: #fff; background: linear-gradient(135deg, var(--aq-green-1), var(--aq-green-2)); box-shadow: 0 6px 16px rgba(20,199,150,.32); }
 .em-btn-soft { color: var(--aq-ink); background: #fff; border: 1px solid var(--aq-line); }
 .em-note { font-size: 12px; color: var(--aq-muted); }
-.em-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 18px; }
-.em-stat { display: block; text-decoration: none; padding: 14px 16px; border-radius: 18px; background: #fff; border: 2px solid transparent; box-shadow: 0 6px 18px rgba(14,116,110,.08); }
+.em-cards { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: clamp(6px, 1vw, 12px); margin-bottom: 18px; }
+.em-stat { display: block; min-width: 0; text-decoration: none; padding: clamp(8px, 1.1vw, 14px) clamp(8px, 1.3vw, 16px); border-radius: 18px; background: #fff; border: 2px solid transparent; box-shadow: 0 6px 18px rgba(14,116,110,.08); }
 .em-stat.on { border-color: #10b981; background: #f0fdf8; }
-.em-stat .n { font-size: 26px; font-weight: 800; color: var(--aq-ink); line-height: 1.1; }
-.em-stat .l { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 800; margin-top: 4px; }
+.em-stat .n { font-size: clamp(18px, 2.1vw, 26px); font-weight: 800; color: var(--aq-ink); line-height: 1.1; }
+.em-stat .l { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 800; margin-top: 4px; min-width: 0; }
+.em-stat .l .em-chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-size: clamp(9px, .95vw, 11px); padding: 3px clamp(6px, .8vw, 11px); }
 .em-stat small { display: block; color: var(--aq-muted); font-size: 11px; margin-top: 3px; line-height: 1.3; }
+@media (max-width: 1150px) { .em-stat small { display: none; } }          /* the description is still in the hover tooltip */
+@media (max-width: 700px)  { .em-stat .em-chip i { display: none; } .em-stat { border-radius: 14px; } }
+.em-hours { height: 34px; padding: 0 8px; border-radius: 10px; border: 1px solid var(--aq-line); background: #fff; font-weight: 700; font-family: inherit; }
 .em-filters { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
 .em-filters label { font-size: 11px; font-weight: 800; color: var(--aq-muted); display: block; margin-bottom: 3px; }
 .em-filters input { height: 38px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--aq-line); background: #fff; font-family: inherit; }
@@ -163,8 +184,16 @@ ob_start();
             <b>Sent</b> only means Google accepted the email. If an address is wrong or the mailbox is full, Google sends a failure notice back to the sending mailbox &mdash;
             press <b>Check bounces</b> to read those notices and update the list.
             <?php if ($last): ?><br>Last check: <b><?php echo htmlspecialchars($last['time']); ?></b> &mdash; <?php echo htmlspecialchars($last['message']); ?><?php else: ?><br>Bounces have not been checked yet.<?php endif; ?>
+            <?php if ($auto_min > 0): ?><br>The mailbox is also checked automatically when you open this page (at most every <?php echo $auto_min; ?> minutes).<?php endif; ?>
         </div>
-        <div style="display:flex; gap:10px; flex-wrap:wrap;">
+        <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+            <label class="em-note" style="display:flex; align-items:center; gap:6px;">Show as Delivered after
+                <select class="em-hours" onchange="emSetHours(this.value)">
+                    <?php foreach (array(1 => '1 hour', 2 => '2 hours', 4 => '4 hours', 6 => '6 hours', 12 => '12 hours', 24 => '24 hours', 48 => '48 hours') as $hv => $hl): ?>
+                        <option value="<?php echo $hv; ?>" <?php echo ($hrs === $hv) ? 'selected' : ''; ?>><?php echo $hl; ?></option>
+                    <?php endforeach; ?>
+                </select>
+            </label>
             <button type="button" class="em-btn em-btn-soft" onclick="emTest()"><i class="las la-plug"></i> Test mailbox</button>
             <a class="em-btn em-btn-soft" href="<?php echo htmlspecialchars(em_url(array('export' => 1))); ?>"><i class="las la-file-csv"></i> Export CSV</a>
             <button type="button" class="em-btn em-btn-go" onclick="emCheck()"><i class="las la-sync"></i> Check bounces</button>
@@ -241,14 +270,48 @@ function emBanner(ok, text) {
     d.innerHTML = '<div class="em-banner ' + (ok ? 'ok' : 'bad') + '"></div>';
     d.firstChild.textContent = text;
 }
+// Read the reply as text first, so a PHP warning/error can be shown instead of a cryptic "JSON.parse" message.
+function emParse(t) {
+    t = t.replace(/^\uFEFF/, '');
+    try { return JSON.parse(t); } catch (e) {}
+    var i = t.indexOf('{"ok"');                       // warnings printed before the JSON: keep the JSON part
+    if (i > -1) { try { return JSON.parse(t.slice(i)); } catch (e2) {} }
+    throw new Error('Unexpected reply from the server: ' + t.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 400));
+}
 function emCall(action, label, onDone) {
     document.getElementById('em_overlay_text').textContent = label;
     document.getElementById('em_overlay').style.display = 'flex';
-    fetch('email_monitor.php?action=' + action, { method: 'POST' })
-        .then(function (r) { if (!r.ok) throw new Error('Server error ' + r.status); return r.json(); })
+    fetch('email_monitor.php?action=' + action, { method: 'POST', credentials: 'same-origin' })
+        .then(function (r) {
+            return r.text().then(function (t) {
+                if (!r.ok) throw new Error('Server error ' + r.status + ': ' + t.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300));
+                return emParse(t);
+            });
+        })
         .then(function (j) { document.getElementById('em_overlay').style.display = 'none'; onDone(j); })
-        .catch(function (e) { document.getElementById('em_overlay').style.display = 'none'; emBanner(false, 'Request failed: ' + e.message); });
+        .catch(function (e) { document.getElementById('em_overlay').style.display = 'none'; emBanner(false, e.message); });
 }
+function emSetHours(h) {
+    fetch('email_monitor.php?action=set_hours', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'hours=' + encodeURIComponent(h) })
+        .then(function () { window.location.reload(); });
+}
+// Silent check when the page opens: no overlay, the page only reloads if something new (bounce / delay) was found.
+function emAuto() {
+    emBanner(true, 'Checking the mailbox for new bounce notices...');
+    document.getElementById('em_msg').firstChild.className = 'em-banner info';
+    fetch('email_monitor.php?action=check_bounces', { method: 'POST', credentials: 'same-origin' })
+        .then(function (r) { return r.text(); })
+        .then(function (t) {
+            var j = emParse(t);
+            if (j.ok && (j.bounced + j.delayed) > 0) { emBanner(true, j.message); setTimeout(function () { window.location.reload(); }, 1200); }
+            else if (j.ok) { document.getElementById('em_msg').innerHTML = ''; }
+            else { emBanner(false, j.message); }
+        })
+        .catch(function (e) { emBanner(false, e.message); });
+}
+<?php if ($auto_min > 0 && $grand > 0 && ($last === null || (time() - strtotime($last['time'])) > $auto_min * 60)): ?>
+window.addEventListener('load', function () { emAuto(); });
+<?php endif; ?>
 function emCheck() {
     emCall('check_bounces', 'Reading the mailbox for bounce notices...', function (j) {
         emBanner(j.ok, j.message);
