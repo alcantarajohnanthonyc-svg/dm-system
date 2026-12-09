@@ -270,7 +270,8 @@ if (isset($_GET['action'])) {
                                 'end_date' => $final_end,
                                 'has_soa' => $has_soa,
                                 'has_data' => $has_data,
-                                'has_dm' => true
+                                'has_dm' => true,
+                                'excess' => (float)str_replace(',', '', $metrics['total_final_dm'])
                             ];
                         }
                     } else {
@@ -377,7 +378,8 @@ if (isset($_GET['action'])) {
                                 'end_date' => $resolved_end,
                                 'has_soa' => $has_soa,
                                 'has_data' => $has_data,
-                                'has_dm' => true
+                                'has_dm' => true,
+                                'excess' => (float)str_replace(',', '', $metrics['total_final_dm'])
                             ];
                         }
                     } else {
@@ -473,6 +475,19 @@ if (isset($_GET['action'])) {
             foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) { $mapping[trim((string)$r['account_number'])] = $r; }
         }
 
+        // excess charges per account for the same coverage range (2025 & backward: Final DM | 2026 & forward: Final Excess Charges)
+        $excess = [];
+        try {
+            $stmt = $conn->prepare("SELECT dmi.* FROM debit_memo_items dmi WHERE dmi.dm_id IN ($in)" . $range);
+            $stmt->execute(array_merge($ids, $range_params));
+            foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $it) {
+                $k = (int)$it['dm_id'];
+                $excess[$k] = (isset($excess[$k]) ? $excess[$k] : 0.0) + dm_final_amount($it);
+            }
+        } catch (Throwable $e) {
+            error_log('get_bulk_review_light excess: ' . $e->getMessage());
+        }
+
         $accounts = [];
         foreach ($ids as $id) {
             if (!isset($memos[$id])) continue;
@@ -491,6 +506,7 @@ if (isset($_GET['action'])) {
                 'has_soa'         => isset($soa_ids[$id]),
                 'has_data'        => ((int)$m['item_cnt'] > 0),
                 'has_dm'          => true,
+                'excess'          => round(isset($excess[$id]) ? $excess[$id] : 0.0, 2),
             ];
         }
         dm_json_out(['status' => 'success', 'accounts' => $accounts]);
@@ -1826,6 +1842,24 @@ $base_query = http_build_query($current_params);
             </div>
         </div>
         
+        <div class="mb-3 px-4 py-3 bg-white border border-slate-200 rounded-2xl flex items-center gap-x-6 gap-y-2 flex-wrap">
+            <span class="text-[10px] font-extrabold text-slate-500 uppercase tracking-wider">Send options</span>
+            <label class="inline-flex items-center gap-2 text-xs font-semibold text-gray-700 cursor-pointer" title="Skip accounts with No Data or Missing Email">
+                <input type="checkbox" id="optCompleteOnly" onchange="bulkOptChanged()" class="rounded border-gray-300 text-emerald-600">
+                Only complete details (valid email + has data)
+            </label>
+            <label class="inline-flex items-center gap-2 text-xs font-semibold text-gray-700 cursor-pointer" title="Skip accounts that have no matching SOA">
+                <input type="checkbox" id="optRequireSoa" onchange="bulkOptChanged()" class="rounded border-gray-300 text-emerald-600">
+                Only with SOA
+            </label>
+            <label class="inline-flex items-center gap-2 text-xs font-semibold text-gray-700 cursor-pointer" title="Skip accounts whose excess charges are below ₱1.00 (₱0.00 to ₱0.99)">
+                <input type="checkbox" id="optExcessOnly" onchange="bulkOptChanged()" class="rounded border-gray-300 text-emerald-600">
+                Only with excess charges (skip below &#8369;1.00)
+            </label>
+            <span class="ml-auto inline-flex items-center gap-2 px-2.5 py-1 bg-slate-900 text-white rounded-lg text-xs font-bold">
+                Will send: <span id="countWillSend">0</span> <span class="text-slate-400">|</span> Skipped: <span id="countWillSkip">0</span>
+            </span>
+        </div>
         <div class="border border-gray-200 rounded-2xl overflow-y-auto flex-grow max-h-[48vh] shadow-inner bg-white">
             <table class="w-full text-left border-collapse text-xs">
                 <thead class="bg-slate-100/80 sticky top-0 z-10 text-slate-700 font-bold uppercase text-[10px] tracking-wider backdrop-blur-sm">
@@ -2928,6 +2962,41 @@ function closeBulkEmailReviewModal() {
     document.getElementById('bulkEmailReviewModal').style.display = 'none';
 }
 
+/* ---------- send options: who gets an email (complete details / SOA / excess charges) ---------- */
+function bulkOptOn(id) { const el = document.getElementById(id); return !!(el && el.checked); }
+function bulkAnyOpt() { return bulkOptOn('optCompleteOnly') || bulkOptOn('optRequireSoa') || bulkOptOn('optExcessOnly'); }
+// '' = will be sent, otherwise the reason it is skipped
+function bulkSkipReason(acc) {
+    if (!acc.has_dm || !acc.dm_id || acc.dm_id == 0) return 'No Debit Memo';
+    const noEmail = !acc.recipient_email || !isValidEmail(String(acc.recipient_email).trim());
+    if (bulkOptOn('optCompleteOnly')) {
+        if (!acc.has_data) return 'No Data';
+        if (noEmail) return 'Missing Email';
+    }
+    if (bulkOptOn('optRequireSoa') && !acc.has_soa) return 'Without SOA';
+    if (bulkOptOn('optExcessOnly') && acc.excess !== undefined && acc.excess !== null && Number(acc.excess) < 1) return 'Below ₱1 Excess';
+    return '';
+}
+function bulkUpdateSendCounters() {
+    let send = 0, skip = 0;
+    bulkAccountsCache.forEach(function (acc) { if (bulkSkipReason(acc)) skip++; else send++; });
+    const a = document.getElementById('countWillSend'), b = document.getElementById('countWillSkip');
+    if (a) a.innerText = send.toLocaleString();
+    if (b) b.innerText = skip.toLocaleString();
+}
+function bulkSkipSummary() {
+    if (!bulkAnyOpt()) return '';
+    const by = {}; let total = 0;
+    bulkAccountsCache.forEach(function (acc) {
+        const r = bulkSkipReason(acc);
+        if (r && r !== 'No Debit Memo') { by[r] = (by[r] || 0) + 1; total++; }
+    });
+    if (!total) return '';
+    return 'Skipped ' + total.toLocaleString() + ' account(s) by your send options: ' +
+        Object.keys(by).map(function (k) { return k + ' ' + by[k].toLocaleString(); }).join(', ');
+}
+function bulkOptChanged() { renderBulkReviewTable(); }
+
 function renderBulkReviewTable() {
     const tbody = document.getElementById('bulkReviewTableBody');
     tbody.innerHTML = '';
@@ -2936,7 +3005,7 @@ function renderBulkReviewTable() {
 
     bulkAccountsCache.forEach((acc, idx) => {
         let tr = document.createElement('tr');
-        tr.className = "hover:bg-slate-50/80 transition-colors border-b border-gray-100";
+        tr.className = "hover:bg-slate-50/80 transition-colors border-b border-gray-100" + (bulkSkipReason(acc) ? " opacity-40" : "");
         
         let statusBadge = '';
         let previewButton = '';
@@ -2991,6 +3060,7 @@ function updateRecipientEmailAndRefresh(index, value) {
         }
         
         statusCell.innerHTML = statusBadge;
+        if (tbody.rows[index]) tbody.rows[index].classList.toggle('opacity-40', !!bulkSkipReason(acc));
     }
 
     updateBulkStatusCounters();
@@ -3018,6 +3088,7 @@ function updateBulkStatusCounters() {
     document.getElementById('countMissingEmail').innerText = missingEmailCount;
     document.getElementById('countMissingSOA').innerText = missingSoaCount;
     document.getElementById('countNoData').innerText = noDataCount;
+        bulkUpdateSendCounters();
 }
 
 function switchPreviewMode(mode) {
@@ -3173,13 +3244,14 @@ function submitConfirmedEmail() {
 }
 
 function proceedBulkDispatchFromModal() {
-    let validAccounts = bulkAccountsCache.filter(acc => acc.has_dm && acc.dm_id && acc.dm_id != 0);
+    let validAccounts = bulkAccountsCache.filter(acc => acc.has_dm && acc.dm_id && acc.dm_id != 0 && !bulkSkipReason(acc));
 
     if (validAccounts.length === 0) {
-        alert("No valid account with Debit Memo found.");
+        alert(bulkAnyOpt() ? "No account matches your send options. Untick an option or fix the missing details." : "No valid account with Debit Memo found.");
         return;
     }
 
+    window.bulkSkipNote = bulkSkipSummary();   // shown at the top of the live log
     closeBulkEmailReviewModal();
     
     let dmIds = validAccounts.map(acc => acc.dm_id);
@@ -3242,6 +3314,7 @@ async function executeDispatchFetch(formData, countNum) {
     
     let accumulatedReports = []; 
     progressLog.innerHTML = '';
+    if (window.bulkSkipNote) { progressLog.innerHTML += '<div class="text-amber-300">' + window.bulkSkipNote + '</div>'; window.bulkSkipNote = ''; }
 
     for (let i = 0; i < dmIds.length; i += chunkSize) {
         currentBatchIndex++;

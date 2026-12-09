@@ -221,6 +221,8 @@ function rp_xml_excel($filename, $sheet_name, array $meta, array $headers, array
     echo '<Style ss:ID="Head"><Alignment ss:Horizontal="Center" ss:Vertical="Center" ss:WrapText="1"/>' . $border . '<Interior ss:Color="#CFE5E1" ss:Pattern="Solid"/><Font ss:Bold="1"/></Style>';
     echo '<Style ss:ID="Cell"><Alignment ss:Vertical="Center"/>' . $border . '</Style>';
     echo '<Style ss:ID="Money"><Alignment ss:Horizontal="Right" ss:Vertical="Center"/>' . $border . '<NumberFormat ss:Format="#,##0.00"/></Style>';
+    echo '<Style ss:ID="Sub"><Alignment ss:Vertical="Center"/>' . $border . '<Interior ss:Color="#F1F5F9" ss:Pattern="Solid"/><Font ss:Bold="1"/></Style>';
+    echo '<Style ss:ID="SubMoney"><Alignment ss:Horizontal="Right" ss:Vertical="Center"/>' . $border . '<Interior ss:Color="#F1F5F9" ss:Pattern="Solid"/><Font ss:Bold="1"/><NumberFormat ss:Format="#,##0.00"/></Style>';
     echo '</Styles>' . "\n";
     echo '<Worksheet ss:Name="' . $esc($sheet_name) . '"><Table>' . "\n";
 
@@ -236,12 +238,14 @@ function rp_xml_excel($filename, $sheet_name, array $meta, array $headers, array
     echo '</Row>' . "\n";
 
     foreach ($rows as $r) {
+        $is_sub = !empty($r['_sub']);   // SUBTOTAL / GRAND TOTAL row: bold + shaded
+        unset($r['_sub']);
         echo '<Row>';
         foreach ($r as $i => $val) {
             if (in_array($i, $numeric_cols, true) && $val !== '' && $val !== null) {
-                echo '<Cell ss:StyleID="Money"><Data ss:Type="Number">' . number_format((float)$val, 2, '.', '') . '</Data></Cell>';
+                echo '<Cell ss:StyleID="' . ($is_sub ? 'SubMoney' : 'Money') . '"><Data ss:Type="Number">' . number_format((float)$val, 2, '.', '') . '</Data></Cell>';
             } else {
-                echo '<Cell ss:StyleID="Cell"><Data ss:Type="String">' . $esc($val) . '</Data></Cell>';
+                echo '<Cell ss:StyleID="' . ($is_sub ? 'Sub' : 'Cell') . '"><Data ss:Type="String">' . $esc($val) . '</Data></Cell>';
             }
         }
         echo '</Row>' . "\n";
@@ -256,9 +260,31 @@ function rp_xml_excel($filename, $sheet_name, array $meta, array $headers, array
 function rp_masterfile_where(array $f) {
     $w = '';
     $p = array();
-    if ($f['q'] !== '')              { $w .= " AND dm.account_number LIKE ?"; $p[] = '%' . $f['q'] . '%'; }
+    // keyword + the field to search in (All Fields / Account Number / Mobile Number / Company / Assignee)
+    if ($f['q'] !== '') {
+        $like = '%' . $f['q'] . '%';
+        $sb   = isset($f['mf_search_by']) ? $f['mf_search_by'] : 'all';
+        $map  = array('account_number' => 'dm.account_number', 'mobile_number' => 'dmi.mobile_number', 'company' => 'dm.company', 'assignee' => 'dm.assignee_name');
+        if (isset($map[$sb])) {
+            $w .= " AND " . $map[$sb] . " LIKE ?";
+            $p[] = $like;
+        } else {
+            $w .= " AND (dm.account_number LIKE ? OR dmi.mobile_number LIKE ? OR dm.company LIKE ? OR dm.assignee_name LIKE ?)";
+            array_push($p, $like, $like, $like, $like);
+        }
+    }
     if ($f['carrier_name'] !== '') { $w .= " AND dmi.carrier_name = ?"; $p[] = $f['carrier_name']; }
     if ($f['company'] !== '')      { $w .= " AND dm.company = ?";       $p[] = $f['company']; }
+    // Filters dropdown (several values allowed)
+    $in = function ($vals) { return implode(',', array_fill(0, count($vals), '?')); };
+    $lst = function ($k) use ($f) { return rp_rcp_arr(isset($f[$k]) ? $f[$k] : array()); };
+    if ($v = $lst('mf_carriers'))  { $w .= " AND TRIM(dmi.carrier_name) IN (" . $in($v) . ")";  foreach ($v as $x) $p[] = $x; }
+    if ($v = $lst('mf_companies')) { $w .= " AND TRIM(dm.company) IN (" . $in($v) . ")";        foreach ($v as $x) $p[] = $x; }
+    if ($v = $lst('mf_assignees')) { $w .= " AND TRIM(dm.assignee_name) IN (" . $in($v) . ")";  foreach ($v as $x) $p[] = $x; }
+    if ($v = $lst('mf_types'))     {   // Account Type comes from the Account Mapping
+        $w .= " AND TRIM(dm.account_number) IN (SELECT TRIM(ae.account_number) FROM account_emails ae WHERE TRIM(ae.account_type) IN (" . $in($v) . "))";
+        foreach ($v as $x) $p[] = $x;
+    }
     if ($f['start_date'] !== '')   { $w .= " AND dmi.coverage_start >= ?"; $p[] = $f['start_date']; }
     if ($f['end_date'] !== '')     { $w .= " AND dmi.coverage_start <= ?"; $p[] = $f['end_date']; }
     return array($w, $p);
@@ -597,6 +623,18 @@ $f = array(
     'role'           => rp_rcp_role(rp_get('role')),
     'grp'            => rp_get('grp'),
     'department'     => rp_get('department'),
+    // BU Admin & President filters (Filters dropdown)
+    'search_by'      => in_array(rp_get('search_by'), array('account_number', 'name', 'employee_id', 'group', 'department', 'company'), true) ? rp_get('search_by') : 'all',
+    // default = checked on first open / Reset; once the filter form is submitted, 'excess_set' tells us whether the user unticked it
+    'excess_only'    => isset($_GET['excess_set']) ? (rp_get('excess_only') === '1' ? '1' : '') : '1',
+    'companies'      => rp_rcp_arr(isset($_GET['companies']) ? $_GET['companies'] : array()),
+    'carriers'       => rp_rcp_arr(isset($_GET['carriers']) ? $_GET['carriers'] : array()),
+    // Debit Masterfile filters (Filters dropdown)
+    'mf_search_by'   => in_array(rp_get('mf_search_by'), array('account_number', 'mobile_number', 'company', 'assignee'), true) ? rp_get('mf_search_by') : 'all',
+    'mf_companies'   => rp_rcp_arr(isset($_GET['mf_companies']) ? $_GET['mf_companies'] : array()),
+    'mf_carriers'    => rp_rcp_arr(isset($_GET['mf_carriers']) ? $_GET['mf_carriers'] : array()),
+    'mf_types'       => rp_rcp_arr(isset($_GET['mf_types']) ? $_GET['mf_types'] : array()),
+    'mf_assignees'   => rp_rcp_arr(isset($_GET['mf_assignees']) ? $_GET['mf_assignees'] : array()),
 );
 
 rp_rcp_handle_post($conn);
@@ -659,9 +697,11 @@ if ($report === 'masterfile' && $action === 'export') {
             'Debit Masterfile',
             array(
                 'DEBIT MASTERFILE REPORT',
-                'COMPANY: ' . ($f['company'] !== '' ? $f['company'] : 'ALL COMPANIES'),
-                'CARRIER: ' . ($f['carrier_name'] !== '' ? $f['carrier_name'] : 'ALL CARRIERS'),
-                'ACCOUNT NUMBER: ' . ($f['q'] !== '' ? $f['q'] : 'ALL'),
+                'COMPANY: ' . (!empty($f['mf_companies']) ? implode(', ', $f['mf_companies']) : ($f['company'] !== '' ? $f['company'] : 'ALL COMPANIES')),
+                'CARRIER: ' . (!empty($f['mf_carriers']) ? implode(', ', $f['mf_carriers']) : ($f['carrier_name'] !== '' ? $f['carrier_name'] : 'ALL CARRIERS')),
+                'ACCOUNT TYPE: ' . (!empty($f['mf_types']) ? implode(', ', $f['mf_types']) : 'ALL'),
+                'ASSIGNEE: ' . (!empty($f['mf_assignees']) ? implode(', ', $f['mf_assignees']) : 'ALL'),
+                'SEARCH: ' . ($f['q'] !== '' ? $f['q'] : 'ALL'),
                 'COVERAGE: ' . (($f['start_date'] !== '' || $f['end_date'] !== '') ? ($f['start_date'] . ' to ' . $f['end_date']) : 'ANY')
             ),
             $mf_headers,
@@ -677,19 +717,31 @@ if ($report === 'masterfile' && $action === 'export') {
 // -------------------------------------------------------------------------
 // DROPDOWN OPTIONS + CARD COUNTS
 // -------------------------------------------------------------------------
-$opt = array('companies' => array(), 'carriers' => array(), 'telcos' => array(), 'periods' => array(), 'senders' => array(), 'groups' => array());
+$opt = array('account_types' => array(), 'assignees' => array(), 'companies' => array(), 'carriers' => array(), 'telcos' => array(), 'periods' => array(), 'senders' => array(), 'groups' => array());
 $counts = array('masterfile' => null, 'soa' => null, 'email' => null, 'recipients' => null);
 
 try {
     if ($report === 'masterfile') {
         $opt['companies'] = rp_col($conn, "SELECT DISTINCT company FROM debit_memos WHERE company IS NOT NULL AND company != '' ORDER BY company ASC");
         $opt['carriers']  = rp_col($conn, "SELECT DISTINCT carrier_name FROM debit_memo_items WHERE carrier_name IS NOT NULL AND carrier_name != '' ORDER BY carrier_name ASC");
+        $opt['assignees'] = rp_col($conn, "SELECT DISTINCT TRIM(assignee_name) AS a FROM debit_memos WHERE assignee_name IS NOT NULL AND TRIM(assignee_name) != '' ORDER BY a ASC");
+        try {   // Account Type is set in Email Mapping (Accounts tab)
+            $opt['account_types'] = rp_col($conn, "SELECT DISTINCT TRIM(account_type) AS t FROM account_emails WHERE account_type IS NOT NULL AND TRIM(account_type) != '' ORDER BY t ASC");
+        } catch (Throwable $e) { $opt['account_types'] = array(); }
     } elseif ($report === 'soa') {
         $opt['telcos']  = rp_col($conn, "SELECT DISTINCT telco FROM pdf_extracted_details WHERE telco IS NOT NULL AND telco != '' ORDER BY telco ASC");
         $opt['periods'] = rp_col($conn, "SELECT DISTINCT billing_period FROM pdf_extracted_details WHERE billing_period IS NOT NULL AND billing_period != '' ORDER BY billing_period DESC");
     } elseif ($report === 'recipients') {
         $opt['groups'] = rp_col($conn, "SELECT DISTINCT group_name FROM account_emails WHERE group_name IS NOT NULL AND group_name != '' ORDER BY group_name ASC");
         $opt['departments'] = rp_col($conn, "SELECT DISTINCT department FROM account_emails WHERE department IS NOT NULL AND department != '' ORDER BY department ASC");
+        // companies from the account mapping (Accounts tab) + the debit memos
+        try {
+            $opt['companies'] = rp_col($conn, "SELECT c FROM (SELECT TRIM(company) AS c FROM account_emails WHERE company IS NOT NULL AND TRIM(company) != ''
+                                                              UNION SELECT TRIM(company) AS c FROM debit_memos WHERE company IS NOT NULL AND TRIM(company) != '') x ORDER BY c ASC");
+        } catch (Throwable $e) {   // account_emails.company not created yet (open Email Mapping once)
+            $opt['companies'] = rp_col($conn, "SELECT DISTINCT TRIM(company) AS c FROM debit_memos WHERE company IS NOT NULL AND TRIM(company) != '' ORDER BY c ASC");
+        }
+        $opt['carriers']    = rp_col($conn, "SELECT DISTINCT TRIM(carrier_name) AS c FROM debit_memo_items WHERE carrier_name IS NOT NULL AND TRIM(carrier_name) != '' ORDER BY c ASC");
     } else {
         $opt['telcos']   = rp_col($conn, "SELECT DISTINCT telco FROM dispatch_logs WHERE telco IS NOT NULL AND telco != '' AND telco != 'N/A' ORDER BY telco ASC");
         $opt['senders']  = rp_col($conn, "SELECT DISTINCT sent_by FROM dispatch_logs WHERE sent_by IS NOT NULL AND sent_by != '' ORDER BY sent_by ASC");
@@ -1287,11 +1339,7 @@ body > .flex-1.flex.flex-col.overflow-y-auto > main {
 
             <div class="rp-filters">
                 <?php if ($report === 'masterfile'): ?>
-                    <?= rp_select('carrier_name', 'Carrier / Telco', rp_opts($opt['carriers']), $f['carrier_name'], 'All carriers') ?>
-                    <?= rp_select('company', 'Company / Branch', rp_opts($opt['companies']), $f['company'], 'All companies') ?>
-                    <label class="rp-field"><span>Search account number</span>
-                        <input type="search" name="q" value="<?= rp_e($f['q']) ?>" placeholder="Enter account number">
-                    </label>
+                    <?= rp_mf_filters($f, $opt) ?>
 
                 <?php elseif ($report === 'soa'): ?>
                     <?= rp_select('telco', 'Telco', rp_opts($opt['telcos']), $f['telco'], 'All telcos') ?>
@@ -1309,7 +1357,7 @@ body > .flex-1.flex.flex-col.overflow-y-auto > main {
                     </label>
 
                 <?php elseif ($report === 'recipients'): ?>
-                    <?= rp_rcp_filters($f, $opt['groups'], isset($opt['departments']) ? $opt['departments'] : array()) ?>
+                    <?= rp_rcp_filters($f, $opt['groups'], isset($opt['departments']) ? $opt['departments'] : array(), $opt['companies'], $opt['carriers']) ?>
 
                 <?php else: ?>
                     <?= rp_select('status', 'Status', array('SUCCESS' => 'Sent', 'FAILED' => 'Failed'), $f['status'], 'Sent and failed') ?>
@@ -1321,6 +1369,7 @@ body > .flex-1.flex.flex-col.overflow-y-auto > main {
                     </label>
                 <?php endif; ?>
 
+<?php if ($report !== 'recipients' && $report !== 'masterfile'): ?>
                 <div class="rp-field">
                     <span id="rpDateLabel"><?= ($report === 'masterfile' || $report === 'recipients') ? 'Coverage date' : ($report === 'soa' ? 'Imported date' : 'Date sent') ?></span>
                     <div class="rp-range">
@@ -1329,8 +1378,10 @@ body > .flex-1.flex.flex-col.overflow-y-auto > main {
                         <input type="date" name="end_date" value="<?= rp_e($f['end_date']) ?>" aria-label="To date">
                     </div>
                 </div>
+<?php endif; ?>
             </div>
 
+<?php if ($report !== 'recipients' && $report !== 'masterfile'): ?>
             <div class="rp-actions">
                 <button type="submit" name="action" value="view" class="rp-btn rp-btn-primary">
                     <i class="las la-search" aria-hidden="true"></i> View report
@@ -1341,6 +1392,7 @@ body > .flex-1.flex.flex-col.overflow-y-auto > main {
                     <i class="las la-file-excel" aria-hidden="true"></i> Download Excel
                 </button>
             </div>
+<?php endif; ?>
         </form>
     </section>
 

@@ -4,8 +4,8 @@
  *
  * Helpers para sa "BU Admin & President" report sa loob ng reports.php.
  *
- *  - Totals by Group      -> President Email + PDF Summary Attachment (Group, Department, Employee ID, Employee Name, Account Number, Mobile Number, Approved Plan, Current Charges, Total Excess Charges)
- *  - Totals by Department -> BU Admin & Coordinator Email + PDF Summary Attachment (Department, Employee ID, Employee Name, Account Number, Mobile Number, Approved Plan, Current Charges, Total Excess Charges)
+ *  - Totals by Group      -> President Email + PDF Summary Attachment (Group, Department, Employee ID, Employee Name, Account Number, Mobile Number, Approved Plan, Current Charges, Excess Charges)
+ *  - Totals by Department -> BU Admin & Coordinator Email + PDF Summary Attachment (Department, Employee ID, Employee Name, Account Number, Mobile Number, Approved Plan, Current Charges, Excess Charges)
  *  - Naka-attach rin ang individual Debit Memo PDF ng bawat account.
  */
 
@@ -18,6 +18,8 @@ if (!function_exists('getBuAdminEmailTemplate')) {
 // -------------------------------------------------------------------------
 // ROLES & COLUMN MAPPINGS
 // -------------------------------------------------------------------------
+require_once __DIR__ . '/org_mapping.php';
+
 function rp_rcp_roles() {
     return array(
         'president' => array('label' => 'Group President', 'name_col' => 'president', 'email_col' => 'president_email'),
@@ -76,18 +78,21 @@ function rp_rcp_amount_sql($conn, $col) {
 
 function rp_rcp_fetch($conn, array $f, $role = '', $use_cache = true) {
     $keys = array();
-    foreach (array('start_date', 'end_date', 'grp', 'department', 'q') as $k) { $keys[] = isset($f[$k]) ? (string)$f[$k] : ''; }
+    foreach (array('start_date', 'end_date', 'grp', 'department', 'q', 'search_by', 'excess_only', 'companies', 'carriers') as $k) {
+        $v = isset($f[$k]) ? $f[$k] : '';
+        $keys[] = is_array($v) ? implode(',', $v) : (string)$v;
+    }
     $file = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rcp_' . md5(implode('|', $keys)) . '.cache';
 
     if ($use_cache && empty($_GET['refresh']) && is_file($file) && (time() - filemtime($file)) < 120) {
         $raw = @file_get_contents($file);
         $data = $raw !== false ? @unserialize($raw, array('allowed_classes' => false)) : false;
-        if (is_array($data)) return $data;
+        if (is_array($data)) return rp_rcp_org_enrich($conn, $data);
     }
 
     $rows = rp_rcp_fetch_uncached($conn, $f);
     if ($use_cache) { @file_put_contents($file, serialize($rows), LOCK_EX); }
-    return $rows;
+    return rp_rcp_org_enrich($conn, $rows);
 }
 
 function rp_rcp_fetch_uncached($conn, array $f) {
@@ -109,6 +114,9 @@ function rp_rcp_fetch_uncached($conn, array $f) {
     $emp_email_col   = $pick(array('email_address'));
     $emp_status_col  = $pick(array('employee_status'));
     $other_cc_col    = $pick(array('other_cc'));
+    $company_col     = $pick(array('company'));
+    $type_col        = $pick(array('account_type'));
+    $co_expr         = "COALESCE(NULLIF(TRIM($company_col), ''), TRIM(dm.company))";
 
     $cc = rp_rcp_amount_sql($conn, 'current_charges');
     $ap = rp_rcp_amount_sql($conn, 'approved_plan');
@@ -125,22 +133,44 @@ function rp_rcp_fetch_uncached($conn, array $f) {
     $params = array();
     if (!empty($f['start_date'])) { $item_where .= " AND dmi.coverage_start >= ?"; $params[] = $f['start_date']; }
     if (!empty($f['end_date']))   { $item_where .= " AND dmi.coverage_start <= ?"; $params[] = $f['end_date']; }
+    // Telco / Carrier (checkbox list, includes the "OTHER" carrier)
+    $carriers = rp_rcp_arr(isset($f['carriers']) ? $f['carriers'] : array());
+    if (!empty($carriers)) {
+        $item_where .= " AND TRIM(dmi.carrier_name) IN (" . implode(',', array_fill(0, count($carriers), '?')) . ")";
+        foreach ($carriers as $c) { $params[] = $c; }
+    }
 
     $where = '';
     if (!empty($f['grp']))        { $where .= " AND ae.group_name = ?";  $params[] = $f['grp']; }
     if (!empty($f['department'])) { $where .= " AND ae.department = ?"; $params[] = $f['department']; }
+    // Company (checkbox list, debit_memos.company)
+    $companies = rp_rcp_arr(isset($f['companies']) ? $f['companies'] : array());
+    if (!empty($companies)) {
+        $where .= " AND $co_expr IN (" . implode(',', array_fill(0, count($companies), '?')) . ")";
+        foreach ($companies as $c) { $params[] = $c; }
+    }
+    // With excess charges only: hide accounts whose excess is zero
+    if (!empty($f['excess_only'])) { $where .= " AND t.excess >= 1"; }
     if (!empty($f['q'])) {
         $like = '%' . $f['q'] . '%';
-        $where .= " AND (ae.account_number LIKE ? OR ae.full_name LIKE ? OR ae.employee_id LIKE ? OR ae.department LIKE ? OR ae.group_name LIKE ?)";
-        array_push($params, $like, $like, $like, $like, $like);
+        $sb   = isset($f['search_by']) ? (string)$f['search_by'] : 'all';
+        $map  = array('account_number' => 'ae.account_number', 'name' => 'ae.full_name', 'employee_id' => 'ae.employee_id',
+                      'group' => 'ae.group_name', 'department' => 'ae.department', 'company' => $co_expr);
+        if (isset($map[$sb])) {
+            $where .= " AND " . $map[$sb] . " LIKE ?";
+            $params[] = $like;
+        } else {
+            $where .= " AND (ae.account_number LIKE ? OR ae.full_name LIKE ? OR ae.employee_id LIKE ? OR ae.department LIKE ? OR ae.group_name LIKE ? OR $co_expr LIKE ?)";
+            array_push($params, $like, $like, $like, $like, $like, $like);
+        }
     }
 
     $sql = "SELECT dm.dm_id, ae.account_number, ae.full_name, ae.employee_id, ae.mobile_number, ae.group_name,
-                   ae.department, dm.company AS company_name,
+                   ae.department, $co_expr AS company_name,
                    $pres_col AS president_name, $pres_email_col AS president_email,
                    $head_col AS bu_head_name, $head_email_col AS bu_head_email,
                    $coord_col AS coord_name, $coord_email_col AS coord_email,
-                   $emp_email_col AS employee_email, $emp_status_col AS employee_status, $other_cc_col AS other_cc,
+                   $emp_email_col AS employee_email, $emp_status_col AS employee_status, $other_cc_col AS other_cc, $type_col AS account_type,
                    t.cur, t.plan, t.excess
             FROM (
                 SELECT dmi.dm_id,
@@ -154,9 +184,17 @@ function rp_rcp_fetch_uncached($conn, array $f) {
             INNER JOIN debit_memos dm ON dm.dm_id = t.dm_id
             INNER JOIN account_emails ae ON ae.account_number = TRIM(dm.account_number)
             WHERE 1=1 $where
-            ORDER BY ae.group_name ASC, ae.department ASC, ae.account_number ASC";
+            ORDER BY $co_expr ASC, ae.group_name ASC, ae.department ASC, ae.account_number ASC";
 
     return rp_all($conn, $sql, $params);
+}
+
+// string | array -> clean list of unique, non-empty strings
+function rp_rcp_arr($v) {
+    if (!is_array($v)) { $v = ($v === '' || $v === null) ? array() : array($v); }
+    $o = array();
+    foreach ($v as $x) { $x = trim((string)$x); if ($x !== '') $o[$x] = $x; }
+    return array_values($o);
 }
 
 function rp_rcp_split_emails($s) {
@@ -176,56 +214,133 @@ function rp_rcp_coverage(array $f) {
     return 'As of current billing';
 }
 
+// Account rows get their President(s) / BU Admin scopes from the Companies and Groups & Departments mapping
+// (done after the cache, so a change in the mapping shows up immediately).
+function rp_rcp_org_enrich($conn, array $rows) {
+    static $ready = false;
+    org_set_pdo($conn);
+    if (!$ready) { org_ensure_tables($conn); $ready = true; }
+    org_maps(true);
+    foreach ($rows as &$a) {
+        $co = isset($a['company_name']) ? $a['company_name'] : '';
+        $a['org_pres']  = org_presidents_of($co);
+        $a['bu_scopes'] = org_scopes($co, isset($a['group_name']) ? $a['group_name'] : '', isset($a['department']) ? $a['department'] : '');
+    }
+    unset($a);
+    return $rows;
+}
+
+function rp_rcp_label_part($v, $none) {
+    $v = trim((string)$v);
+    return $v === '' ? $none : $v;
+}
+
+// President targets ('group')  = one per COMPANY  (all Presidents of the company)
+// BU Admin targets  ('dept')   = one per BU Admin SCOPE: a department, a group (all its departments) or the whole company.
+//                                A BU Admin sees everything under the level where he/she is set.
 function rp_rcp_targets(array $accounts, $type) {
     $t = array();
-    foreach ($accounts as $a) {
-        if ($type === 'group') {
-            $key = trim((string)$a['group_name']);
-            if ($key === '') $key = 'No group';
-            $mail_cols = array('president_email');
-            $name_cols = array('president_name');
-        } else {
-            $key = trim((string)$a['department']);
-            if ($key === '') $key = 'No department';
-            $mail_cols = array('bu_head_email', 'coord_email');
-            $name_cols = array('bu_head_name', 'coord_name');
-        }
-
-        if (!isset($t[$key])) {
-            $t[$key] = array('key' => $key, 'label' => $key, 'to' => array(), 'names' => array(),
-                             'accounts' => array(), 'cur' => 0.0, 'plan' => 0.0, 'excess' => 0.0);
-        }
-        foreach ($mail_cols as $c) {
-            foreach (rp_rcp_split_emails(isset($a[$c]) ? $a[$c] : '') as $e) { $t[$key]['to'][strtolower($e)] = $e; }
-        }
-        foreach ($name_cols as $c) {
-            $nm = trim((string)(isset($a[$c]) ? $a[$c] : ''));
-            if ($nm !== '') $t[$key]['names'][$nm] = true;
-        }
+    $init = function ($key, $label, $level, $co, $gr, $dp) {
+        return array('key' => $key, 'label' => $label, 'level' => $level, 'company' => $co, 'group' => $gr, 'dept' => $dp,
+                     'to' => array(), 'names' => array(), 'accounts' => array(), 'cur' => 0.0, 'plan' => 0.0, 'excess' => 0.0);
+    };
+    $add = function (&$t, $key, $a) {
         $t[$key]['accounts'][] = $a;
         $t[$key]['cur']    += (float)$a['cur'];
         $t[$key]['plan']   += (float)$a['plan'];
         $t[$key]['excess'] += (float)$a['excess'];
+    };
+
+    foreach ($accounts as $a) {
+        $co = rp_rcp_label_part(isset($a['company_name']) ? $a['company_name'] : '', '(No company)');
+        $gr = rp_rcp_label_part($a['group_name'], '(No group)');
+        $dp = rp_rcp_label_part($a['department'], '(No department)');
+
+        if ($type === 'group') {
+            $key = $co;
+            if (!isset($t[$key])) $t[$key] = $init($key, $co, 'company', $co, '', '');
+            if (!empty($a['org_pres'])) {
+                foreach ($a['org_pres'] as $p) {
+                    foreach (rp_rcp_split_emails($p['email']) as $e) { $t[$key]['to'][strtolower($e)] = $e; }
+                    $nm = $p['name'] !== '' ? $p['name'] : $p['email'];
+                    $t[$key]['names'][$nm] = true;
+                }
+            } else {   // nothing mapped for this company yet: old per-account President
+                foreach (rp_rcp_split_emails(isset($a['president_email']) ? $a['president_email'] : '') as $e) { $t[$key]['to'][strtolower($e)] = $e; }
+                $nm = trim((string)(isset($a['president_name']) ? $a['president_name'] : ''));
+                if ($nm !== '') $t[$key]['names'][$nm] = true;
+            }
+            $add($t, $key, $a);
+            continue;
+        }
+
+        // ---- BU Admin scopes ----
+        $scopes = isset($a['bu_scopes']) ? $a['bu_scopes'] : array();
+        if (empty($scopes)) {
+            $legacy = array();
+            foreach (array('bu_head_email', 'coord_email') as $c) {
+                foreach (rp_rcp_split_emails(isset($a[$c]) ? $a[$c] : '') as $e) { $legacy[strtolower($e)] = $e; }
+            }
+            if (!empty($legacy)) {          // not mapped yet, but typed on the account (old way)
+                $key = 'legacy|' . $dp;
+                if (!isset($t[$key])) $t[$key] = $init($key, $dp . ' (old per-account BU Admin)', 'legacy', $co, $gr, $dp);
+                foreach ($legacy as $k => $e) { $t[$key]['to'][$k] = $e; }
+                foreach (array('bu_head_name', 'coord_name') as $c) {
+                    $nm = trim((string)(isset($a[$c]) ? $a[$c] : ''));
+                    if ($nm !== '') $t[$key]['names'][$nm] = true;
+                }
+            } else {
+                $key = 'none';
+                if (!isset($t[$key])) $t[$key] = $init($key, '(No BU Admin mapped)', 'none', '', '', '');
+            }
+            $add($t, $key, $a);
+            continue;
+        }
+        foreach ($scopes as $sc) {
+            $key = $sc['key'];
+            if (!isset($t[$key])) {
+                if ($sc['level'] === 'department')   { $t[$key] = $init($key, $co . ' / ' . $gr . ' / ' . $dp, 'department', $co, $gr, $dp); }
+                elseif ($sc['level'] === 'group')    { $t[$key] = $init($key, $co . ' / ' . $gr . ' (all departments)', 'group', $co, $gr, ''); }
+                else                                 { $t[$key] = $init($key, $co . ' (all groups & departments)', 'company', $co, '', ''); }
+            }
+            foreach ($sc['admins'] as $p) {
+                foreach (rp_rcp_split_emails($p['email']) as $e) { $t[$key]['to'][strtolower($e)] = $e; }
+                $nm = $p['name'] !== '' ? $p['name'] : $p['email'];
+                $t[$key]['names'][$nm] = true;
+            }
+            $add($t, $key, $a);
+        }
     }
     foreach ($t as $k => $v) { $t[$k]['to'] = array_values($v['to']); }
-    ksort($t, SORT_NATURAL | SORT_FLAG_CASE);
+
+    if ($type === 'group') {
+        ksort($t, SORT_NATURAL | SORT_FLAG_CASE);
+    } else {
+        $rank = array('company' => 0, 'group' => 1, 'department' => 2, 'legacy' => 3, 'none' => 4);
+        uasort($t, function ($x, $y) use ($rank) {
+            $a = strtolower($x['company']); $b = strtolower($y['company']);
+            if ($a !== $b) return strnatcmp($a, $b);
+            if ($rank[$x['level']] !== $rank[$y['level']]) return $rank[$x['level']] - $rank[$y['level']];
+            $c = strnatcmp(strtolower($x['group'] . '|' . $x['dept']), strtolower($y['group'] . '|' . $y['dept']));
+            return $c !== 0 ? $c : strnatcmp($x['label'], $y['label']);
+        });
+    }
     return $t;
 }
 
 function rp_rcp_build($type, array $target, $coverage) {
-    if ($type === 'group') {
+    if ($type === 'group') {      // President: one row per Group of the company
         $by = array();
         foreach ($target['accounts'] as $a) {
-            $d = trim((string)$a['department']);
-            if ($d === '') $d = 'No department';
-            if (!isset($by[$d])) {
-                $by[$d] = array('name' => $d, 'identifier' => '', 'current_charges' => 0, 'approved_plan' => 0, 'excess' => 0);
+            $g = rp_rcp_label_part($a['group_name'], '(No group)');
+            if (!isset($by[$g])) {
+                $by[$g] = array('name' => $g, 'identifier' => '', 'current_charges' => 0, 'approved_plan' => 0, 'excess' => 0);
             }
-            $by[$d]['current_charges'] += (float)$a['cur'];
-            $by[$d]['approved_plan']   += (float)$a['plan'];
-            $by[$d]['excess']          += (float)$a['excess'];
+            $by[$g]['current_charges'] += (float)$a['cur'];
+            $by[$g]['approved_plan']   += (float)$a['plan'];
+            $by[$g]['excess']          += (float)$a['excess'];
         }
-        return getPresidentEmailTemplate($target['label'], array_values($by), $coverage, '', 'Department');
+        return getPresidentEmailTemplate($target['label'], array_values($by), $coverage, '', 'Group');
     }
 
     $rows = array();
@@ -241,6 +356,79 @@ function rp_rcp_build($type, array $target, $coverage) {
         );
     }
     return getBuAdminEmailTemplate($target['label'], $rows, $coverage, '');
+}
+
+// -------------------------------------------------------------------------
+// COMPANY > GROUP > DEPARTMENT TREE (rows + Subtotals + Grand Total) - used by the page, the Excel download and the attachments
+// -------------------------------------------------------------------------
+function rp_rcp_node_add(array &$n, array $a) {
+    $n['n']++;
+    $n['cur']    += (float)$a['cur'];
+    $n['plan']   += (float)$a['plan'];
+    $n['excess'] += (float)$a['excess'];
+}
+function rp_rcp_node_new() { return array('n' => 0, 'cur' => 0.0, 'plan' => 0.0, 'excess' => 0.0); }
+
+function rp_rcp_tree(array $accounts) {
+    $tree = array();
+    foreach ($accounts as $a) {
+        $c = rp_rcp_label_part(isset($a['company_name']) ? $a['company_name'] : '', '(No company)');
+        $g = rp_rcp_label_part($a['group_name'], '(No group)');
+        $d = rp_rcp_label_part($a['department'], '(No department)');
+        if (!isset($tree[$c])) $tree[$c] = array('t' => rp_rcp_node_new(), 'groups' => array());
+        if (!isset($tree[$c]['groups'][$g])) $tree[$c]['groups'][$g] = array('t' => rp_rcp_node_new(), 'depts' => array());
+        if (!isset($tree[$c]['groups'][$g]['depts'][$d])) $tree[$c]['groups'][$g]['depts'][$d] = array('t' => rp_rcp_node_new(), 'accounts' => array());
+        rp_rcp_node_add($tree[$c]['t'], $a);
+        rp_rcp_node_add($tree[$c]['groups'][$g]['t'], $a);
+        rp_rcp_node_add($tree[$c]['groups'][$g]['depts'][$d]['t'], $a);
+        $tree[$c]['groups'][$g]['depts'][$d]['accounts'][] = $a;
+    }
+    uksort($tree, 'strnatcasecmp');
+    foreach ($tree as $c => $co) {
+        uksort($tree[$c]['groups'], 'strnatcasecmp');
+        foreach ($tree[$c]['groups'] as $g => $gr) { uksort($tree[$c]['groups'][$g]['depts'], 'strnatcasecmp'); }
+    }
+    return $tree;
+}
+
+/**
+ * Flat list of lines:  t = row | sub_d | sub_g | sub_c | total
+ * $mode 'account' : one row per account (Subtotal Department after its accounts)
+ * $mode 'dept'    : one row per department
+ * $full           : true  = Subtotal Department / Group / Company are always shown
+ *                   false = only where they add something (used for the email attachments)
+ * Grand Total: "GRAND TOTAL" when there is more than one company, else "TOTAL".
+ */
+function rp_rcp_tree_lines(array $tree, $mode = 'account', $full = true) {
+    $lines = array();
+    $G = rp_rcp_node_new();
+    $n_co = count($tree);
+    $line = function ($t, $c, $g, $d, $label, array $n, $acct = null) {
+        return array('t' => $t, 'c' => $c, 'g' => $g, 'd' => $d, 'label' => $label, 'acct' => $acct,
+                     'n' => $n['n'], 'cur' => $n['cur'], 'plan' => $n['plan'], 'excess' => $n['excess']);
+    };
+    foreach ($tree as $c => $co) {
+        $n_gr = count($co['groups']);
+        foreach ($co['groups'] as $g => $gr) {
+            $n_dp = count($gr['depts']);
+            foreach ($gr['depts'] as $d => $dp) {
+                if ($mode === 'account') {
+                    foreach ($dp['accounts'] as $a) {
+                        $one = rp_rcp_node_new(); rp_rcp_node_add($one, $a);
+                        $lines[] = $line('row', $c, $g, $d, '', $one, $a);
+                    }
+                    if ($full || $n_dp > 1) $lines[] = $line('sub_d', $c, $g, $d, 'SUBTOTAL DEPARTMENT - ' . $d, $dp['t']);
+                } else {
+                    $lines[] = $line('row', $c, $g, $d, $d, $dp['t']);
+                }
+            }
+            if ($full || $n_dp > 1 || $n_gr > 1) $lines[] = $line('sub_g', $c, $g, '', 'SUBTOTAL GROUP - ' . $g, $gr['t']);
+        }
+        if ($full || $n_co > 1) $lines[] = $line('sub_c', $c, '', '', 'SUBTOTAL COMPANY - ' . $c, $co['t']);
+        $G['n'] += $co['t']['n']; $G['cur'] += $co['t']['cur']; $G['plan'] += $co['t']['plan']; $G['excess'] += $co['t']['excess'];
+    }
+    if ($G['n'] > 0) $lines[] = $line('total', '', '', '', ($n_co > 1 ? 'GRAND TOTAL - ALL COMPANIES' : 'TOTAL'), $G);
+    return $lines;
 }
 
 // -------------------------------------------------------------------------
@@ -273,38 +461,29 @@ function rp_rcp_pdf_txt($s, $max = 0) {
     return $t;
 }
 
+function rp_rcp_summary_title($type, array $target) {
+    return array(
+        $type === 'group' ? 'EXCESS CHARGES REPORT - PRESIDENT' : 'EXCESS CHARGES REPORT - BU ADMIN',
+        ($type === 'group' ? 'Company: ' : 'BU Admin scope: ') . $target['label'],
+    );
+}
+
 function rp_rcp_generate_summary_pdf($type, array $target, $coverage) {
     if (!rp_rcp_load_fpdf()) return null;
 
-    $is_group = ($type === 'group');
-
     // key, heading, width (mm), align, max characters
-    if ($is_group) {
-        $cols = array(
-            array('group_name',     'Group',                30, 'L', 17),
-            array('department',     'Department',           35, 'L', 20),
-            array('employee_id',    'Employee ID',          22, 'L', 12),
-            array('full_name',      'Employee Name',        45, 'L', 27),
-            array('account_number', 'Account Number',       30, 'L', 16),
-            array('mobile_number',  'Mobile Number',        28, 'L', 15),
-            array('plan',           'Approved Plan',        26, 'R', 0),
-            array('cur',            'Current Charges',      30, 'R', 0),
-            array('excess',         'Total Excess Charges', 31, 'R', 0),
-        );
-        $title = 'GROUP SUMMARY REPORT - PRESIDENT';
-    } else {
-        $cols = array(
-            array('department',     'Department',           45, 'L', 26),
-            array('employee_id',    'Employee ID',          25, 'L', 14),
-            array('full_name',      'Employee Name',        50, 'L', 30),
-            array('account_number', 'Account Number',       32, 'L', 17),
-            array('mobile_number',  'Mobile Number',        30, 'L', 16),
-            array('plan',           'Approved Plan',        30, 'R', 0),
-            array('cur',            'Current Charges',      32, 'R', 0),
-            array('excess',         'Total Excess Charges', 33, 'R', 0),
-        );
-        $title = 'DEPARTMENT SUMMARY REPORT - BU ADMIN';
-    }
+    $cols = array(
+        array('group_name',     'Group',                38, 'L', 22),
+        array('department',     'Department',           42, 'L', 25),
+        array('employee_id',    'Employee ID',          20, 'L', 11),
+        array('full_name',      'Employee Name',        45, 'L', 27),
+        array('account_number', 'Account Number',       28, 'L', 15),
+        array('mobile_number',  'Mobile Number',        25, 'L', 14),
+        array('plan',           'Approved Plan',        25, 'R', 0),
+        array('cur',            'Current Charges',      26, 'R', 0),
+        array('excess',         'Excess Charges',       28, 'R', 0),
+    );
+    $titles = rp_rcp_summary_title($type, $target);
 
     $pdf = new FPDF('L', 'mm', 'A4');
     $pdf->SetMargins(10, 10, 10);
@@ -313,10 +492,10 @@ function rp_rcp_generate_summary_pdf($type, array $target, $coverage) {
 
     $pdf->SetFont('Arial', 'B', 15);
     $pdf->SetTextColor(15, 118, 110);
-    $pdf->Cell(0, 8, $title, 0, 1, 'C');
+    $pdf->Cell(0, 8, $titles[0], 0, 1, 'C');
     $pdf->SetFont('Arial', '', 9);
     $pdf->SetTextColor(80, 80, 80);
-    $pdf->Cell(0, 5, rp_rcp_pdf_txt(($is_group ? 'Group: ' : 'Department: ') . $target['label'] . '   |   Coverage: ' . $coverage), 0, 1, 'C');
+    $pdf->Cell(0, 5, rp_rcp_pdf_txt($titles[1] . '   |   Coverage: ' . $coverage), 0, 1, 'C');
     $pdf->Cell(0, 5, 'Generated: ' . date('M d, Y g:i A'), 0, 1, 'C');
     $pdf->Ln(3);
 
@@ -331,31 +510,34 @@ function rp_rcp_generate_summary_pdf($type, array $target, $coverage) {
     };
     $draw_header();
 
-    $tot_plan = 0.0; $tot_cur = 0.0; $tot_excess = 0.0;
-    foreach ($target['accounts'] as $a) {
-        if ($pdf->GetY() > 188) { $pdf->AddPage(); $draw_header(); }
-        $tot_plan   += (float)$a['plan'];
-        $tot_cur    += (float)$a['cur'];
-        $tot_excess += (float)$a['excess'];
-        foreach ($cols as $c) {
-            $v = isset($a[$c[0]]) ? $a[$c[0]] : '';
-            $txt = ($c[3] === 'R') ? number_format((float)$v, 2) : rp_rcp_pdf_txt($v, $c[4]);
-            $pdf->Cell($c[2], 6, $txt, 1, 0, $c[3]);
-        }
-        $pdf->Ln();
-    }
-
-    if ($pdf->GetY() > 188) { $pdf->AddPage(); $draw_header(); }
     $label_w = 0;
     foreach ($cols as $c) { if ($c[3] === 'L') $label_w += $c[2]; }
-    $num = array_values(array_filter($cols, function ($c) { return $c[3] === 'R'; }));
-    $pdf->SetFont('Arial', 'B', 8);
-    $pdf->SetFillColor(245, 245, 245);
-    $pdf->Cell($label_w, 7, 'TOTAL', 1, 0, 'R', true);
-    $pdf->Cell($num[0][2], 7, number_format($tot_plan, 2), 1, 0, 'R', true);
-    $pdf->Cell($num[1][2], 7, number_format($tot_cur, 2), 1, 0, 'R', true);
-    $pdf->Cell($num[2][2], 7, number_format($tot_excess, 2), 1, 0, 'R', true);
-    $pdf->Ln();
+    $w_plan = 25; $w_cur = 26; $w_ex = 28;
+
+    $lines = rp_rcp_tree_lines(rp_rcp_tree($target['accounts']), 'account', false);
+    foreach ($lines as $ln) {
+        if ($pdf->GetY() > 188) { $pdf->AddPage(); $draw_header(); }
+        if ($ln['t'] === 'row') {
+            $a = $ln['acct'];
+            foreach ($cols as $c) {
+                $v = isset($a[$c[0]]) ? $a[$c[0]] : '';
+                $txt = ($c[3] === 'R') ? number_format((float)$v, 2) : rp_rcp_pdf_txt($v, $c[4]);
+                $pdf->Cell($c[2], 6, $txt, 1, 0, $c[3]);
+            }
+            $pdf->Ln();
+            continue;
+        }
+        // Subtotal / Total line
+        $shade = ($ln['t'] === 'total') ? array(214, 232, 229) : (($ln['t'] === 'sub_c') ? array(232, 238, 246) : array(245, 245, 245));
+        $pdf->SetFont('Arial', 'B', 8);
+        $pdf->SetFillColor($shade[0], $shade[1], $shade[2]);
+        $pdf->Cell($label_w, 7, rp_rcp_pdf_txt($ln['label'] . '  (' . number_format($ln['n']) . ' accounts)', 110), 1, 0, 'R', true);
+        $pdf->Cell($w_plan, 7, number_format($ln['plan'], 2), 1, 0, 'R', true);
+        $pdf->Cell($w_cur, 7, number_format($ln['cur'], 2), 1, 0, 'R', true);
+        $pdf->Cell($w_ex, 7, number_format($ln['excess'], 2), 1, 0, 'R', true);
+        $pdf->Ln();
+        $pdf->SetFont('Arial', '', 8);
+    }
 
     $tmp = tempnam(sys_get_temp_dir(), 'sum_pdf_');
     $pdf->Output('F', $tmp);
@@ -363,9 +545,16 @@ function rp_rcp_generate_summary_pdf($type, array $target, $coverage) {
     return array('path' => $tmp, 'name' => rp_rcp_summary_name($type, $target));
 }
 
-function rp_rcp_summary_name($type, array $target) {
+function rp_rcp_summary_name($type, array $target, $fmt = 'pdf') {
     $clean = preg_replace('/[^a-zA-Z0-9_-]+/', '_', $target['label']);
-    return ($type === 'group' ? 'President_Summary_' : 'BU_Admin_Summary_') . trim($clean, '_') . '.pdf';
+    $clean = substr(trim($clean, '_'), 0, 80);
+    return ($type === 'group' ? 'President_Summary_' : 'BU_Admin_Summary_') . $clean . ($fmt === 'excel' ? '.xls' : '.pdf');
+}
+
+// Summary attachment in the chosen format: 'pdf' | 'excel'
+function rp_rcp_generate_summary($type, array $target, $coverage, $fmt = 'pdf') {
+    if ($fmt === 'excel') return rp_rcp_generate_summary_excel($type, $target, $coverage);
+    return rp_rcp_generate_summary_pdf($type, $target, $coverage);
 }
 
 // -------------------------------------------------------------------------
@@ -381,21 +570,36 @@ function rp_rcp_emp_index(array $accounts) {
     return $m;
 }
 
-// active + may email   -> employee email (CC: Other Personnel)
-// active + walang email -> BU Head + Telco BU Admin Coordinator (CC: Other Personnel)
-// resigned              -> BU Head + Telco BU Admin Coordinator (CC: Other Personnel only)
+// active + has email   -> employee email (CC: Other Personnel)
+// active + no email    -> BU Admin (nearest mapped: department, group, company), else President   (CC: Other Personnel)
+// resigned             -> BU Admin (nearest mapped), else President   (CC: Other Personnel only)
 function rp_rcp_emp_recipients(array $a) {
     $g = function ($k) use ($a) { return isset($a[$k]) ? $a[$k] : ''; };
     $emp  = rp_rcp_split_emails($g('employee_email'));
-    $head = rp_rcp_split_emails($g('bu_head_email'));
-    $adm  = rp_rcp_split_emails($g('coord_email'));
-    $pres = rp_rcp_split_emails($g('president_email'));
     $oth  = rp_rcp_split_emails($g('other_cc'));
     $resigned = strtolower(trim((string)$g('employee_status'))) === 'resigned';
 
+    // BU Admin: nearest scope from the Groups & Departments mapping; the old per-account columns only when nothing is mapped
     $bu = array();
-    foreach (array_merge($head, $adm) as $e) { $bu[strtolower($e)] = $e; }
+    if (!empty($a['bu_scopes'])) {
+        foreach ($a['bu_scopes'][0]['admins'] as $r) {
+            foreach (rp_rcp_split_emails($r['email']) as $e) { $bu[strtolower($e)] = $e; }
+        }
+    } else {
+        foreach (array_merge(rp_rcp_split_emails($g('bu_head_email')), rp_rcp_split_emails($g('coord_email'))) as $e) { $bu[strtolower($e)] = $e; }
+    }
     $bu = array_values($bu);
+
+    // President(s): Companies mapping, else the old per-account President
+    $pres = array();
+    if (!empty($a['org_pres'])) {
+        foreach ($a['org_pres'] as $r) {
+            foreach (rp_rcp_split_emails($r['email']) as $e) { $pres[strtolower($e)] = $e; }
+        }
+    } else {
+        foreach (rp_rcp_split_emails($g('president_email')) as $e) { $pres[strtolower($e)] = $e; }
+    }
+    $pres = array_values($pres);
 
     if ($resigned) {
         $to = !empty($bu) ? $bu : $pres;
@@ -577,6 +781,33 @@ function rp_rcp_dm_pdfs($conn, array $accounts, array $f) {
     return $files;
 }
 
+// Debit Memo attachment of each account in the chosen format ('pdf' | 'excel'); same data as the list_dm export
+function rp_rcp_dm_files($conn, array $accounts, array $f, $fmt = 'pdf') {
+    if ($fmt !== 'excel') return rp_rcp_dm_pdfs($conn, $accounts, $f);
+    $files = array();
+    if (!is_file(__DIR__ . '/excel_generator.php')) return $files;
+    require_once __DIR__ . '/excel_generator.php';
+    if (!function_exists('buildDebitMemoExcelXml')) return $files;
+
+    $done = array();
+    foreach ($accounts as $a) {
+        $dm_id = (int)$a['dm_id'];
+        if ($dm_id <= 0 || isset($done[$dm_id])) continue;
+        $done[$dm_id] = true;
+        try {
+            $res = buildDebitMemoExcelXml($dm_id, $conn, null,
+                !empty($f['start_date']) ? $f['start_date'] : null, !empty($f['end_date']) ? $f['end_date'] : null, null, 'contain');
+            if (empty($res['item_count'])) continue;
+            $tmp = tempnam(sys_get_temp_dir(), 'dm_xls_');
+            file_put_contents($tmp, $res['xml']);
+            $files[] = array('path' => $tmp, 'name' => 'Debit_Memo_' . $res['acc_num'] . '.xls', 'type' => 'application/vnd.ms-excel');
+        } catch (Throwable $e) {
+            error_log('reports recipients DM excel ' . $dm_id . ': ' . $e->getMessage());
+        }
+    }
+    return $files;
+}
+
 function rp_rcp_cleanup(array $files) {
     foreach ($files as $fl) {
         if (!empty($fl['path']) && is_file($fl['path'])) { @unlink($fl['path']); }
@@ -651,7 +882,7 @@ function rp_rcp_send(array $to, $subject, $html, array $attachments, array $cc =
     foreach ($attachments as $att) {
         if (!empty($att['path']) && is_file($att['path'])) {
             $msg .= '--' . $boundary . "\r\n";
-            $msg .= 'Content-Type: application/pdf; name="' . $att['name'] . "\"\r\n";
+            $msg .= 'Content-Type: ' . (!empty($att['type']) ? $att['type'] : (preg_match('/\.xls$/i', $att['name']) ? 'application/vnd.ms-excel' : 'application/pdf')) . '; name="' . $att['name'] . "\"\r\n";
             $msg .= "Content-Transfer-Encoding: base64\r\n";
             $msg .= 'Content-Disposition: attachment; filename="' . $att['name'] . "\"\r\n\r\n";
             $msg .= chunk_split(base64_encode(file_get_contents($att['path']))) . "\r\n";
@@ -707,7 +938,7 @@ function rp_rcp_send_admin_report($conn, array $items) {
     $csv_path = tempnam(sys_get_temp_dir(), 'rcp_csv_');
     $fh = fopen($csv_path, 'w');
     fwrite($fh, "\xEF\xBB\xBF");
-    fputcsv($fh, array('Status', 'Date', 'Sent To (Role)', 'Group / Department', 'Recipient Email', 'CC', 'Coverage', 'Accounts', 'Current Charges', 'Total Excess Charges', 'Attachments', 'Sent By', 'Details'));
+    fputcsv($fh, array('Status', 'Date', 'Sent To (Role)', 'Group / Department', 'Recipient Email', 'CC', 'Coverage', 'Accounts', 'Current Charges', 'Excess Charges', 'Attachments', 'Sent By', 'Details'));
 
     $rows_html = '';
     foreach ($items as $it) {
@@ -768,7 +999,8 @@ function rp_rcp_send_admin_report($conn, array $items) {
 }
 
 function rp_rcp_clean_filters($src) {
-    $pf = array('start_date' => '', 'end_date' => '', 'grp' => '', 'department' => '', 'q' => '');
+    $pf = array('start_date' => '', 'end_date' => '', 'grp' => '', 'department' => '', 'q' => '',
+                'search_by' => 'all', 'excess_only' => '', 'companies' => array(), 'carriers' => array());
     if (!is_array($src)) return $pf;
     foreach (array('start_date', 'end_date') as $k) {
         $v = isset($src[$k]) ? trim((string)$src[$k]) : '';
@@ -776,6 +1008,12 @@ function rp_rcp_clean_filters($src) {
     }
     foreach (array('grp', 'department', 'q') as $k) {
         $pf[$k] = isset($src[$k]) ? trim((string)$src[$k]) : '';
+    }
+    $sb = isset($src['search_by']) ? (string)$src['search_by'] : 'all';
+    $pf['search_by']   = in_array($sb, array('all', 'account_number', 'name', 'employee_id', 'group', 'department', 'company'), true) ? $sb : 'all';
+    $pf['excess_only'] = (!empty($src['excess_only']) && $src['excess_only'] !== '0') ? '1' : '';
+    foreach (array('companies', 'carriers') as $k) {
+        $pf[$k] = rp_rcp_arr(isset($src[$k]) ? $src[$k] : array());
     }
     return $pf;
 }
@@ -923,6 +1161,7 @@ function rp_rcp_handle_post($conn) {
             $cc      = rp_rcp_split_emails(isset($_POST['cc']) ? $_POST['cc'] : '');
             $subject = isset($_POST['subject']) ? trim((string)$_POST['subject']) : '';
             $html    = isset($_POST['html_content']) ? (string)$_POST['html_content'] : '';
+            $fmt     = (isset($_POST['attach_format']) && $_POST['attach_format'] === 'excel') ? 'excel' : 'pdf';   // Summary + Debit Memo attachments
 
             // a new dispatch starts: forget the previous batch (the admin report is built from this list)
             if (isset($_POST['first']) && $_POST['first'] === '1') { $_SESSION['rcp_batch'] = array(); }
@@ -1005,10 +1244,10 @@ function rp_rcp_handle_post($conn) {
             $files = array();
             $notes = array();
 
-            // 1) Summary PDF report
+            // 1) Summary report (PDF or Excel)
             if (isset($_POST['include_summary']) && $_POST['include_summary'] === '1') {
-                $sp = rp_rcp_generate_summary_pdf($type, $t, rp_rcp_coverage($pf));
-                if ($sp) { $files[] = $sp; } else { $notes[] = 'Summary PDF skipped (FPDF not found)'; }
+                $sp = rp_rcp_generate_summary($type, $t, rp_rcp_coverage($pf), $fmt);
+                if ($sp) { $files[] = $sp; } else { $notes[] = 'Summary ' . ($fmt === 'excel' ? 'Excel' : 'PDF') . ' skipped' . ($fmt === 'excel' ? '' : ' (FPDF not found)'); }
             }
 
             // 2) Optional Debit Memo PDFs (the ones that were checked)
@@ -1017,7 +1256,7 @@ function rp_rcp_handle_post($conn) {
             if (!empty($ids)) {
                 $sel = array();
                 foreach ($t['accounts'] as $a) { if (isset($ids[(int)$a['dm_id']])) $sel[] = $a; }
-                $files = array_merge($files, rp_rcp_dm_pdfs($conn, $sel, $pf));
+                $files = array_merge($files, rp_rcp_dm_files($conn, $sel, $pf, $fmt));
             }
 
             // 2b) SOA files that were checked (employees only) - only files that belong to this account
@@ -1103,24 +1342,148 @@ function rp_rcp_handle_post($conn) {
 // -------------------------------------------------------------------------
 // EXCEL & UI FUNCTIONS
 // -------------------------------------------------------------------------
-function rp_rcp_export(array $accounts, array $f, $role) {
-    $out = array();
-    foreach ($accounts as $a) {
-        $out[] = array(
-            $a['group_name'], $a['department'], $a['president_name'], $a['bu_head_name'], $a['coord_name'],
-            $a['account_number'], $a['full_name'], $a['employee_id'], $a['mobile_number'],
-            (float)$a['cur'], (float)$a['plan'], (float)$a['excess'],
-        );
+// -------------------------------------------------------------------------
+// EXCEL WORKBOOK  (SpreadsheetML .xls)   Sheet 1 "Pivot" = Company > Group > Department summary
+//                                        Sheet 2 "Data"  = one clean row per account (no subtotal rows, ready to filter / pivot)
+// -------------------------------------------------------------------------
+function rp_rcp_workbook_xml(array $meta, array $accounts) {
+    $esc = function ($v) {
+        $v = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F]/', '', (string)$v);
+        return htmlspecialchars($v, ENT_QUOTES | ENT_XML1, 'UTF-8');
+    };
+    $n2   = function ($v) { return number_format((float)$v, 2, '.', ''); };
+    $thin = '<Borders><Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#E2E8F0"/></Borders>';
+    $style = function ($id, array $o = array()) use ($thin) {
+        $al = '<Alignment ss:Vertical="Center"' . (isset($o['h']) ? ' ss:Horizontal="' . $o['h'] . '"' : '') . (isset($o['indent']) ? ' ss:Indent="' . $o['indent'] . '"' : '') . (!empty($o['wrap']) ? ' ss:WrapText="1"' : '') . '/>';
+        $fo = '<Font ss:FontName="Calibri"' . (isset($o['size']) ? ' ss:Size="' . $o['size'] . '"' : '') . (!empty($o['bold']) ? ' ss:Bold="1"' : '') . (isset($o['color']) ? ' ss:Color="' . $o['color'] . '"' : '') . '/>';
+        $in = isset($o['fill']) ? '<Interior ss:Color="' . $o['fill'] . '" ss:Pattern="Solid"/>' : '';
+        $nf = isset($o['fmt']) ? '<NumberFormat ss:Format="' . $o['fmt'] . '"/>' : '';
+        return '<Style ss:ID="' . $id . '">' . $al . (empty($o['nob']) ? $thin : '') . $fo . $in . $nf . '</Style>';
+    };
+
+    $x  = '<?xml version="1.0" encoding="UTF-8"?>' . "\n" . '<?mso-application progid="Excel.Sheet"?>' . "\n";
+    $x .= '<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet" xmlns:html="http://www.w3.org/TR/REC-html40">';
+    $x .= '<Styles>';
+    $x .= $style('Title', array('size' => 15, 'bold' => 1, 'color' => '#0F766E', 'nob' => 1));
+    $x .= $style('Meta',  array('size' => 10, 'color' => '#475569', 'nob' => 1));
+    $x .= $style('Head',  array('h' => 'Center', 'wrap' => 1, 'bold' => 1, 'color' => '#FFFFFF', 'fill' => '#0F766E'));
+    $x .= $style('HeadL', array('h' => 'Left', 'bold' => 1, 'color' => '#FFFFFF', 'fill' => '#0F766E'));
+    // pivot levels: Company (band) / Group / Department / Grand total
+    $x .= $style('Co',  array('bold' => 1, 'color' => '#0B5A54', 'fill' => '#CFE5E1'));
+    $x .= $style('CoI', array('bold' => 1, 'color' => '#0B5A54', 'fill' => '#CFE5E1', 'h' => 'Right', 'fmt' => '#,##0'));
+    $x .= $style('CoM', array('bold' => 1, 'color' => '#0B5A54', 'fill' => '#CFE5E1', 'h' => 'Right', 'fmt' => '#,##0.00'));
+    $x .= $style('Gr',  array('bold' => 1, 'indent' => 1, 'fill' => '#EEF6F5'));
+    $x .= $style('GrI', array('bold' => 1, 'fill' => '#EEF6F5', 'h' => 'Right', 'fmt' => '#,##0'));
+    $x .= $style('GrM', array('bold' => 1, 'fill' => '#EEF6F5', 'h' => 'Right', 'fmt' => '#,##0.00'));
+    $x .= $style('Dp',  array('indent' => 3));
+    $x .= $style('DpI', array('h' => 'Right', 'fmt' => '#,##0'));
+    $x .= $style('DpM', array('h' => 'Right', 'fmt' => '#,##0.00'));
+    $x .= $style('Gt',  array('bold' => 1, 'color' => '#FFFFFF', 'fill' => '#0F172A'));
+    $x .= $style('GtI', array('bold' => 1, 'color' => '#FFFFFF', 'fill' => '#0F172A', 'h' => 'Right', 'fmt' => '#,##0'));
+    $x .= $style('GtM', array('bold' => 1, 'color' => '#FFFFFF', 'fill' => '#0F172A', 'h' => 'Right', 'fmt' => '#,##0.00'));
+    // data sheet
+    $x .= $style('Cell',  array());
+    $x .= $style('Money', array('h' => 'Right', 'fmt' => '#,##0.00'));
+    $x .= '</Styles>';
+
+    // ---------------- Sheet 1: Pivot ----------------
+    $tree = rp_rcp_tree($accounts);
+    $x .= '<Worksheet ss:Name="Pivot"><Table>';
+    $x .= '<Column ss:Width="330"/><Column ss:Width="70"/><Column ss:Width="105"/><Column ss:Width="105"/><Column ss:Width="105"/>';
+    foreach ($meta as $i => $line) {
+        $x .= '<Row' . ($i === 0 ? ' ss:Height="24"' : '') . '><Cell ss:StyleID="' . ($i === 0 ? 'Title' : 'Meta') . '"><Data ss:Type="String">' . $esc($line) . '</Data></Cell></Row>';
     }
-    $meta = array(
-        'BU ADMIN & PRESIDENT REPORT',
-        'GROUP: ' . ($f['grp'] !== '' ? $f['grp'] : 'ALL'),
-        'DEPARTMENT: ' . ($f['department'] !== '' ? $f['department'] : 'ALL'),
-        'COVERAGE: ' . (($f['start_date'] !== '' || $f['end_date'] !== '') ? ($f['start_date'] . ' to ' . $f['end_date']) : 'ANY DATE'),
+    $x .= '<Row/>';
+    $x .= '<Row ss:Height="24"><Cell ss:StyleID="HeadL"><Data ss:Type="String">Company / Group / Department</Data></Cell>'
+        . '<Cell ss:StyleID="Head"><Data ss:Type="String">Accounts</Data></Cell><Cell ss:StyleID="Head"><Data ss:Type="String">Approved Plan</Data></Cell>'
+        . '<Cell ss:StyleID="Head"><Data ss:Type="String">Current Charges</Data></Cell><Cell ss:StyleID="Head"><Data ss:Type="String">Excess Charges</Data></Cell></Row>';
+    $prow = function ($p, $label, array $n) use (&$x, $esc, $n2) {
+        $x .= '<Row><Cell ss:StyleID="' . $p . '"><Data ss:Type="String">' . $esc($label) . '</Data></Cell>'
+            . '<Cell ss:StyleID="' . $p . 'I"><Data ss:Type="Number">' . (int)$n['n'] . '</Data></Cell>'
+            . '<Cell ss:StyleID="' . $p . 'M"><Data ss:Type="Number">' . $n2($n['plan']) . '</Data></Cell>'
+            . '<Cell ss:StyleID="' . $p . 'M"><Data ss:Type="Number">' . $n2($n['cur']) . '</Data></Cell>'
+            . '<Cell ss:StyleID="' . $p . 'M"><Data ss:Type="Number">' . $n2($n['excess']) . '</Data></Cell></Row>';
+    };
+    $grand = rp_rcp_node_new();
+    foreach ($tree as $c => $co) {
+        $prow('Co', $c, $co['t']);
+        foreach ($co['groups'] as $g => $gr) {
+            $prow('Gr', $g, $gr['t']);
+            foreach ($gr['depts'] as $d => $dp) { $prow('Dp', $d, $dp['t']); }
+        }
+        $grand['n'] += $co['t']['n']; $grand['plan'] += $co['t']['plan']; $grand['cur'] += $co['t']['cur']; $grand['excess'] += $co['t']['excess'];
+    }
+    if ($grand['n'] > 0) $prow('Gt', count($tree) > 1 ? 'GRAND TOTAL - ALL COMPANIES' : 'GRAND TOTAL', $grand);
+    $x .= '</Table></Worksheet>';
+
+    // ---------------- Sheet 2: Data ----------------
+    $cols = array(
+        array('Company', 170), array('Group', 170), array('Department', 210), array('Account Type', 90), array('Account Number', 105),
+        array('Employee Name', 200), array('Employee ID', 80), array('Mobile Number', 100),
+        array('Approved Plan', 95, 1), array('Current Charges', 95, 1), array('Excess Charges', 95, 1),
+        array('President(s)', 200), array('BU Admin (nearest)', 200),
     );
-    rp_xml_excel('BU_Admin_President_Report_' . date('Y-m-d_His') . '.xls', 'Recipients', $meta,
-        array('Group', 'Department', 'President', 'BU Head', 'Telco BU Admin Coordinator', 'Account Number', 'Employee Name', 'Employee ID', 'Mobile Number', 'Current Charges', 'Approved Plan', 'Excess Charges'),
-        $out, array(9, 10, 11));
+    $names = function ($rows) {
+        $o = array();
+        foreach ($rows as $r) { $o[] = ($r['name'] !== '' ? $r['name'] : $r['email']); }
+        return implode(', ', $o);
+    };
+    $x .= '<Worksheet ss:Name="Data"><Table>';
+    foreach ($cols as $c) { $x .= '<Column ss:Width="' . $c[1] . '"/>'; }
+    $x .= '<Row ss:Height="24">';
+    foreach ($cols as $c) { $x .= '<Cell ss:StyleID="Head"><Data ss:Type="String">' . $esc($c[0]) . '</Data></Cell>'; }
+    $x .= '</Row>';
+    foreach ($tree as $c => $co) {
+        foreach ($co['groups'] as $g => $gr) {
+            foreach ($gr['depts'] as $d => $dp) {
+                foreach ($dp['accounts'] as $a) {
+                    $vals = array(
+                        $c, $g, $d, isset($a['account_type']) ? $a['account_type'] : '', $a['account_number'],
+                        $a['full_name'], $a['employee_id'], $a['mobile_number'],
+                        (float)$a['plan'], (float)$a['cur'], (float)$a['excess'],
+                        !empty($a['org_pres']) ? $names($a['org_pres']) : '',
+                        !empty($a['bu_scopes']) ? $names($a['bu_scopes'][0]['admins']) : '',
+                    );
+                    $x .= '<Row>';
+                    foreach ($cols as $i => $col) {
+                        if (!empty($col[2])) { $x .= '<Cell ss:StyleID="Money"><Data ss:Type="Number">' . $n2($vals[$i]) . '</Data></Cell>'; }
+                        else                 { $x .= '<Cell ss:StyleID="Cell"><Data ss:Type="String">' . $esc($vals[$i]) . '</Data></Cell>'; }
+                    }
+                    $x .= '</Row>';
+                }
+            }
+        }
+    }
+    $x .= '</Table></Worksheet></Workbook>';
+    return $x;
+}
+
+function rp_rcp_export(array $accounts, array $f, $role) {
+    $list = function ($v) { $v = rp_rcp_arr($v); return !empty($v) ? implode(', ', $v) : 'All'; };
+    $meta = array(
+        'Excess Charges Report',
+        'Company: ' . $list(isset($f['companies']) ? $f['companies'] : array()) . '   |   Group: ' . ($f['grp'] !== '' ? $f['grp'] : 'All') . '   |   Department: ' . ($f['department'] !== '' ? $f['department'] : 'All'),
+        'Telco / Carrier: ' . $list(isset($f['carriers']) ? $f['carriers'] : array()) . '   |   Only with excess charges (PHP 1.00 up): ' . (!empty($f['excess_only']) ? 'Yes' : 'No'),
+        'Coverage: ' . (($f['start_date'] !== '' || $f['end_date'] !== '') ? ($f['start_date'] . ' to ' . $f['end_date']) : 'Any date'),
+        'Sheet "Pivot" = summary per Company > Group > Department.  Sheet "Data" = one row per account.',
+    );
+    $xml = rp_rcp_workbook_xml($meta, $accounts);
+
+    header('Content-Type: application/vnd.ms-excel; charset=UTF-8');
+    header('Content-Disposition: attachment; filename="Excess_Charges_Report_' . date('Y-m-d_His') . '.xls"');
+    header('Pragma: no-cache');
+    header('Expires: 0');
+    echo $xml;
+    exit;
+}
+
+// Same workbook as an e-mail attachment (President / BU Admin summary)
+function rp_rcp_generate_summary_excel($type, array $target, $coverage) {
+    $titles = rp_rcp_summary_title($type, $target);
+    $meta = array($titles[0], $titles[1], 'Coverage: ' . $coverage, 'Generated: ' . date('M d, Y g:i A'), 'Sheet "Pivot" = summary.  Sheet "Data" = one row per account.');
+    $tmp = tempnam(sys_get_temp_dir(), 'sum_xls_');
+    file_put_contents($tmp, rp_rcp_workbook_xml($meta, $target['accounts']));
+    return array('path' => $tmp, 'name' => rp_rcp_summary_name($type, $target, 'excel'), 'type' => 'application/vnd.ms-excel');
 }
 
 function rp_rcp_flash_html() {
@@ -1131,10 +1494,148 @@ function rp_rcp_flash_html() {
     return '<div class="rp-alert" role="status" style="' . $style . '">' . rp_e($fl['text']) . '</div>';
 }
 
-function rp_rcp_filters(array $f, array $groups, array $departments = array()) {
-    $h  = rp_select('grp', 'Group', rp_opts($groups), $f['grp'], 'All groups');
-    $h .= rp_select('department', 'Department', rp_opts($departments), isset($f['department']) ? $f['department'] : '', 'All departments');
-    $h .= '<label class="rp-field"><span>Search</span><input type="search" name="q" value="' . rp_e($f['q']) . '" placeholder="Account, name, or department"></label>';
+function rp_rcp_filter_css() {
+    return '<style>
+.rcpf-bar{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}
+.rcpf-in{height:2.4rem;padding:0 .7rem;border:1px solid var(--line);border-radius:10px;background:#fff;font:inherit;font-size:.8125rem;font-weight:500;color:var(--ink)}
+.rcpf-q{flex:1;min-width:12rem;max-width:22rem}
+.rcpf-dd{position:relative}
+.rcpf-btn{height:2.4rem;padding:0 .9rem;border:1px solid var(--line);border-radius:10px;background:#fff;font:inherit;font-size:.8125rem;font-weight:700;color:var(--ink);cursor:pointer;display:inline-flex;align-items:center;gap:.4rem}
+.rcpf-btn:hover{background:#f1f5f9}
+.rcpf-badge{background:#0f766e;color:#fff;border-radius:999px;font-size:.65rem;padding:.05rem .45rem}
+.rcpf-menu{position:absolute;left:0;top:calc(100% + .4rem);width:22rem;max-width:90vw;max-height:78vh;overflow:auto;background:#fff;border:1px solid var(--line);border-radius:14px;box-shadow:0 18px 40px rgba(15,23,42,.18);padding:1rem;z-index:60;display:flex;flex-direction:column;gap:1rem}
+.rcpf-menu[hidden]{display:none}
+.rcpf-sec>b{display:block;font-size:.62rem;letter-spacing:.06em;text-transform:uppercase;color:#94a3b8;border-bottom:1px solid var(--line);padding-bottom:.25rem;margin-bottom:.4rem}
+.rcpf-two{display:grid;grid-template-columns:1fr 1fr;gap:.5rem}
+.rcpf-two input{height:2.2rem;padding:0 .5rem;border:1px solid var(--line);border-radius:8px;font:inherit;font-size:.8rem;width:100%}
+.rcpf-list{max-height:9rem;overflow:auto;display:grid;gap:.1rem}
+.rcpf-chk{display:flex;align-items:center;gap:.5rem;font-size:.78rem;font-weight:500;padding:.2rem .3rem;border-radius:6px;cursor:pointer}
+.rcpf-chk:hover{background:#f8fafc}
+.rcpf-chk span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rcpf-none{font-size:.75rem;color:#94a3b8;margin:0}
+.rcpf-exc{background:#ecfdf5;border:1px solid #a7f3d0;border-radius:10px;padding:.55rem .7rem}
+.rcpf-apply{height:2.3rem;border:0;border-radius:10px;background:#0f172a;color:#fff;font:inherit;font-size:.8rem;font-weight:700;cursor:pointer;width:100%}
+.rcpf-search{height:2.4rem;padding:0 1.1rem;border:0;border-radius:10px;background:#0f766e;color:#fff;font:inherit;font-size:.8125rem;font-weight:700;cursor:pointer}
+.rcpf-reset{height:2.4rem;width:2.4rem;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line);border-radius:10px;background:#fff;color:var(--ink);text-decoration:none}
+</style>';
+}
+function rp_rcp_filter_js() {
+    return '<script>
+function rcpfToggle(e){e.preventDefault();e.stopPropagation();var m=document.getElementById("rcpfMenu");if(m)m.hidden=!m.hidden;}
+document.addEventListener("click",function(e){var m=document.getElementById("rcpfMenu");if(m&&!m.hidden&&!e.target.closest(".rcpf-dd"))m.hidden=true;});
+</script>';
+}
+
+// Debit Masterfile: search + Filters dropdown (same look as the BU Admin & President tab)
+function rp_mf_filters(array $f, array $opt) {
+    $g   = function ($k) use ($f) { return isset($f[$k]) ? $f[$k] : ''; };
+    $sb  = $g('mf_search_by') !== '' ? $g('mf_search_by') : 'all';
+    $sel = array(
+        'mf_companies' => rp_rcp_arr($g('mf_companies')), 'mf_carriers' => rp_rcp_arr($g('mf_carriers')),
+        'mf_types' => rp_rcp_arr($g('mf_types')), 'mf_assignees' => rp_rcp_arr($g('mf_assignees')),
+    );
+    $active = 0;
+    foreach ($sel as $v) { if (!empty($v)) $active++; }
+
+    $fields = array('all' => 'All Fields', 'account_number' => 'Account Number', 'mobile_number' => 'Mobile Number', 'company' => 'Company', 'assignee' => 'Assignee');
+    $checks = function ($name, array $all, array $selected) {
+        if (empty($all)) return '<p class="rcpf-none">None found.</p>';
+        $h = '';
+        foreach ($all as $v) {
+            $h .= '<label class="rcpf-chk"><input type="checkbox" name="' . $name . '[]" value="' . rp_e($v) . '"' . (in_array($v, $selected, true) ? ' checked' : '') . '><span title="' . rp_e($v) . '">' . rp_e($v) . '</span></label>';
+        }
+        return $h;
+    };
+
+    $h  = rp_rcp_filter_css();
+    $h .= '<div class="rcpf-bar">';
+    $h .= '<select name="mf_search_by" class="rcpf-in" aria-label="Search field">';
+    foreach ($fields as $k => $lbl) { $h .= '<option value="' . $k . '"' . ($sb === $k ? ' selected' : '') . '>' . rp_e($lbl) . '</option>'; }
+    $h .= '</select>';
+    $h .= '<input type="search" name="q" value="' . rp_e($g('q')) . '" class="rcpf-in rcpf-q" placeholder="Search keyword...">';
+
+    $h .= '<div class="rcpf-dd"><button type="button" class="rcpf-btn" onclick="rcpfToggle(event)"><i class="las la-filter" aria-hidden="true"></i> Filters'
+        . ($active ? ' <span class="rcpf-badge">' . $active . '</span>' : '') . ' <i class="las la-angle-down" aria-hidden="true"></i></button>';
+    $h .= '<div id="rcpfMenu" class="rcpf-menu" hidden>';
+    $h .= '<div class="rcpf-sec"><b>Coverage date</b><div class="rcpf-two">'
+        . '<input type="date" name="start_date" value="' . rp_e($g('start_date')) . '" aria-label="From date">'
+        . '<input type="date" name="end_date" value="' . rp_e($g('end_date')) . '" aria-label="To date"></div></div>';
+    $h .= '<div class="rcpf-sec"><b>Account type</b><div class="rcpf-list">' . $checks('mf_types', $opt['account_types'], $sel['mf_types']) . '</div></div>';
+    $h .= '<div class="rcpf-sec"><b>Company / Branch</b><div class="rcpf-list">' . $checks('mf_companies', $opt['companies'], $sel['mf_companies']) . '</div></div>';
+    $h .= '<div class="rcpf-sec"><b>Carrier / Telco</b><div class="rcpf-list">' . $checks('mf_carriers', $opt['carriers'], $sel['mf_carriers']) . '</div></div>';
+    $h .= '<div class="rcpf-sec"><b>Assignee</b><div class="rcpf-list">' . $checks('mf_assignees', $opt['assignees'], $sel['mf_assignees']) . '</div></div>';
+    $h .= '<button type="submit" name="action" value="view" class="rcpf-apply">Apply Filters</button>';
+    $h .= '</div></div>';
+
+    $h .= '<button type="submit" name="action" value="view" class="rcpf-search">Search</button>';
+    $h .= '<a href="reports.php?report=masterfile" class="rcpf-reset" title="Reset all filters"><i class="las la-redo-alt" aria-hidden="true"></i></a>';
+    $h .= '<span style="flex:1"></span>';
+    $h .= '<button type="submit" name="action" value="export" class="rp-btn rp-btn-export"><i class="las la-file-excel" aria-hidden="true"></i> Download Excel</button>';
+    $h .= '</div>';
+    $h .= rp_rcp_filter_js();
+    return $h;
+}
+
+function rp_rcp_filters(array $f, array $groups, array $departments = array(), array $companies = array(), array $carriers = array()) {
+    $g   = function ($k) use ($f) { return isset($f[$k]) ? $f[$k] : ''; };
+    $sb  = $g('search_by') !== '' ? $g('search_by') : 'all';
+    $sel_c = rp_rcp_arr($g('companies'));
+    $sel_t = rp_rcp_arr($g('carriers'));
+
+    $active = 0;
+    if ($g('grp') !== '') $active++;
+    if ($g('department') !== '') $active++;
+    if (!empty($sel_c)) $active++;
+    if (!empty($sel_t)) $active++;
+    if ($g('excess_only')) $active++;
+
+    $fields = array('all' => 'All Fields', 'account_number' => 'Account Number', 'name' => 'Employee Name', 'employee_id' => 'Employee ID',
+                    'group' => 'Group', 'department' => 'Department', 'company' => 'Company');
+
+    $checks = function ($name, array $all, array $selected) {
+        if (empty($all)) return '<p class="rcpf-none">None found.</p>';
+        $h = '';
+        foreach ($all as $v) {
+            $h .= '<label class="rcpf-chk"><input type="checkbox" name="' . $name . '[]" value="' . rp_e($v) . '"' . (in_array($v, $selected, true) ? ' checked' : '') . '><span title="' . rp_e($v) . '">' . rp_e($v) . '</span></label>';
+        }
+        return $h;
+    };
+
+    $h  = rp_rcp_filter_css();
+
+    $h .= '<div class="rcpf-bar">';
+    $h .= '<select name="search_by" class="rcpf-in" aria-label="Search field">';
+    foreach ($fields as $k => $lbl) { $h .= '<option value="' . $k . '"' . ($sb === $k ? ' selected' : '') . '>' . rp_e($lbl) . '</option>'; }
+    $h .= '</select>';
+    $h .= '<input type="search" name="q" value="' . rp_e($g('q')) . '" class="rcpf-in rcpf-q" placeholder="Search keyword...">';
+
+    $h .= '<div class="rcpf-dd">';
+    $h .= '<button type="button" class="rcpf-btn" onclick="rcpfToggle(event)"><i class="las la-filter" aria-hidden="true"></i> Filters'
+        . ($active ? ' <span class="rcpf-badge">' . $active . '</span>' : '') . ' <i class="las la-angle-down" aria-hidden="true"></i></button>';
+    $h .= '<div id="rcpfMenu" class="rcpf-menu" hidden>';
+
+    $h .= '<div class="rcpf-sec"><b>Coverage date</b><div class="rcpf-two">'
+        . '<input type="date" name="start_date" value="' . rp_e($g('start_date')) . '" aria-label="From date">'
+        . '<input type="date" name="end_date" value="' . rp_e($g('end_date')) . '" aria-label="To date"></div></div>';
+
+    $h .= '<div class="rcpf-exc"><input type="hidden" name="excess_set" value="1"><label class="rcpf-chk" style="padding:0"><input type="checkbox" name="excess_only" value="1"' . ($g('excess_only') ? ' checked' : '') . '>'
+        . '<span style="font-weight:700;color:#065f46;white-space:normal">With excess charges only (hide below &#8369;1.00)</span></label></div>';
+
+    $h .= '<div class="rcpf-sec"><b>Group</b>' . rp_select('grp', '', rp_opts($groups), $g('grp'), 'All groups') . '</div>';
+    $h .= '<div class="rcpf-sec"><b>Department</b>' . rp_select('department', '', rp_opts($departments), $g('department'), 'All departments') . '</div>';
+    $h .= '<div class="rcpf-sec"><b>Company</b><div class="rcpf-list">' . $checks('companies', $companies, $sel_c) . '</div></div>';
+    $h .= '<div class="rcpf-sec"><b>Telco / Carrier (incl. Other)</b><div class="rcpf-list">' . $checks('carriers', $carriers, $sel_t) . '</div></div>';
+
+    $h .= '<button type="submit" name="action" value="view" class="rcpf-apply">Apply Filters</button>';
+    $h .= '</div></div>';
+
+    $h .= '<button type="submit" name="action" value="view" class="rcpf-search">Search</button>';
+    $h .= '<a href="reports.php?report=recipients" class="rcpf-reset" title="Reset all filters"><i class="las la-redo-alt" aria-hidden="true"></i></a>';
+    $h .= '<span style="flex:1"></span>';
+    $h .= '<button type="submit" name="action" value="export" class="rp-btn rp-btn-export"><i class="las la-file-excel" aria-hidden="true"></i> Download Excel</button>';
+    $h .= '</div>';
+
+    $h .= rp_rcp_filter_js();
     return $h;
 }
 
@@ -1156,21 +1657,50 @@ function rp_rcp_names($names) {
     return !empty($names) ? rp_e(implode(', ', array_keys($names))) : '—';
 }
 
+// Company > Group > Department report on the page (Department rows, Subtotal per Group and per Company, Grand Total)
+function rp_rcp_tree_table(array $accounts, array $f) {
+    $h  = '<section class="rp-panel rp-card" style="margin-bottom:1.5rem;">';
+    $h .= '<h3>Report by Company &gt; Group &gt; Department</h3>';
+    if (!$accounts) return $h . '<p class="rp-muted">No accounts match the filters.</p></section>';
+
+    $lines = rp_rcp_tree_lines(rp_rcp_tree($accounts), 'dept', true);
+    $h .= '<div class="rp-scroll" style="max-height:560px;overflow:auto;"><table class="rp-tbl"><thead><tr>';
+    $h .= '<th>Company</th><th>Group</th><th>Department</th><th class="r">Accounts</th><th class="r">Approved Plan</th><th class="r">Current charges</th><th class="r">Excess charges</th>';
+    $h .= '</tr></thead><tbody>';
+    foreach ($lines as $ln) {
+        $nums = '<td class="r">' . number_format($ln['n']) . '</td><td class="r">₱ ' . number_format($ln['plan'], 2) . '</td><td class="r">₱ ' . number_format($ln['cur'], 2) . '</td><td class="r strong">₱ ' . number_format($ln['excess'], 2) . '</td>';
+        if ($ln['t'] === 'row') {
+            $h .= '<tr><td>' . rp_e($ln['c']) . '</td><td>' . rp_e($ln['g']) . '</td><td class="strong">' . rp_e($ln['d']) . '</td>' . $nums . '</tr>';
+        } else {
+            $bg = ($ln['t'] === 'total') ? '#d6e8e5' : (($ln['t'] === 'sub_c') ? '#e8eef6' : '#f1f5f9');
+            $h .= '<tr style="background:' . $bg . ';font-weight:700;"><td colspan="3" class="strong">' . rp_e($ln['label']) . '</td>' . $nums . '</tr>';
+        }
+    }
+    $h .= '</tbody></table></div></section>';
+    return $h;
+}
+
 function rp_rcp_table($type, array $targets, array $f) {
     $is_group = ($type === 'group');
-    $title    = $is_group ? 'Totals by Group' : 'Totals by Department';
-    $send_lbl = $is_group ? 'Email Presidents (selected)' : 'Email BU Admin / Coordinator (selected)';
+    $title    = $is_group ? 'Presidents (by Company)' : 'BU Admins (by Department / Group / Company)';
+    $send_lbl = $is_group ? 'Email Presidents (selected)' : 'Email BU Admins (selected)';
     $cls      = $is_group ? 'rcp-chk-group' : 'rcp-chk-dept';
-    $noun     = $is_group ? 'group' : 'department';
+    $noun     = $is_group ? 'company' : 'BU Admin';
+    $ncols    = $is_group ? 8 : 9;
+    $lv_chip  = array('company' => 'Whole company', 'group' => 'Group', 'department' => 'Department', 'legacy' => 'Old (per account)', 'none' => 'Not mapped');
 
     $h  = '<section class="rp-panel rp-card"' . ($is_group ? '' : ' style="margin-top:1.5rem;"') . '>';
     $h .= '<h3>' . $title . '</h3>';
+    if (!$is_group) {
+        $h .= '<p class="rp-muted" style="margin:0 0 .75rem;">A BU Admin sees everything under the level where he/she is set (Department, Group = all its departments, or the Whole company). '
+            . 'Because these scopes overlap, there is no grand total here &mdash; see the Company &gt; Group &gt; Department report above.</p>';
+    }
     $h .= '<div class="rp-scroll"><table class="rp-tbl"><thead><tr>';
     $h .= '<th style="width:2.5rem;"><input type="checkbox" aria-label="Select all" onclick="rcpToggle(this, \'' . $cls . '\')"></th>';
-    $h .= '<th>' . ($is_group ? 'Group / Company' : 'Department / BU') . '</th>';
-    $h .= $is_group ? '<th>President</th>' : '<th>BU Head / Telco BU Admin Coordinator</th>';
+    if ($is_group) { $h .= '<th>Company</th><th>President(s)</th>'; }
+    else           { $h .= '<th>Level</th><th>Company / Group / Department</th><th>BU Admin(s)</th>'; }
     $h .= '<th>Send to</th>';
-    $h .= '<th class="r">Accounts</th><th class="r">Total current charges</th><th class="r">Total excess charges</th><th>Actions</th>';
+    $h .= '<th class="r">Accounts</th><th class="r">Total current charges</th><th class="r">Excess charges</th><th>Actions</th>';
     $h .= '</tr></thead><tbody>';
 
     foreach ($targets as $key => $v) {
@@ -1179,6 +1709,10 @@ function rp_rcp_table($type, array $targets, array $f) {
 
         $h .= '<tr>';
         $h .= '<td>' . (empty($v['to']) ? '' : '<input type="checkbox" class="' . $cls . '" value="' . rp_e($key) . '">') . '</td>';
+        if (!$is_group) {
+            $lv = isset($v['level']) ? $v['level'] : '';
+            $h .= '<td><span class="rp-chip">' . rp_e(isset($lv_chip[$lv]) ? $lv_chip[$lv] : $lv) . '</span></td>';
+        }
         $h .= '<td class="strong">' . rp_e($v['label']) . '</td>';
         $h .= '<td>' . rp_rcp_names($v['names']) . '</td>';
         $h .= '<td class="clip" title="' . rp_e($to_email) . '">'
@@ -1189,8 +1723,18 @@ function rp_rcp_table($type, array $targets, array $f) {
         $h .= '<td>' . (empty($v['to']) ? '' : '<button type="button" class="rp-btn" style="height:2rem;padding:0 .8rem;" onclick="rcpPreviewRow(\'' . $type . '\', ' . $jkey . ')">Preview &amp; Send</button>') . '</td>';
         $h .= '</tr>';
     }
-    if (!$targets) { $h .= '<tr><td colspan="8">No ' . $noun . ' totals found.</td></tr>'; }
-    $h .= '</tbody></table></div>';
+    if (!$targets) { $h .= '<tr><td colspan="' . $ncols . '">No ' . $noun . ' totals found.</td></tr>'; }
+    $h .= '</tbody>';
+    if ($targets && $is_group) {     // Presidents split the accounts per company, so the grand total is exact
+        $gn = 0; $gc = 0.0; $ge = 0.0;
+        foreach ($targets as $v) { $gn += count($v['accounts']); $gc += (float)$v['cur']; $ge += (float)$v['excess']; }
+        $h .= '<tfoot><tr style="background:#f1f5f9;font-weight:700;">'
+            . '<td></td><td colspan="3" class="strong">GRAND TOTAL - ALL COMPANIES (' . number_format(count($targets)) . ')</td>'
+            . '<td class="r strong">' . number_format($gn) . '</td>'
+            . '<td class="r strong">₱ ' . number_format($gc, 2) . '</td>'
+            . '<td class="r strong">₱ ' . number_format($ge, 2) . '</td><td></td></tr></tfoot>';
+    }
+    $h .= '</table></div>';
 
     if ($targets) {
         $h .= '<div style="margin-top:1rem;display:flex;justify-content:flex-end;">'
@@ -1207,13 +1751,24 @@ function rp_rcp_emp_table(array $accounts, array $f) {
     $h .= '<h3>Totals by Employee</h3>';
     $h .= '<div class="rp-scroll" style="max-height:540px;overflow:auto;"><table class="rp-tbl"><thead><tr>';
     $h .= '<th style="width:2.5rem;"><input type="checkbox" aria-label="Select all" onclick="rcpToggle(this, \'rcp-chk-emp\')"></th>';
-    $h .= '<th>Account Number</th><th>Employee ID</th><th>Employee Name</th><th>Group</th><th>Department</th><th>Mobile Number</th><th>Send to</th>';
-    $h .= '<th class="r">Approved Plan</th><th class="r">Current Charges</th><th class="r">Total Excess Charges</th><th>Actions</th>';
+    $h .= '<th>Account Number</th><th>Employee ID</th><th>Employee Name</th><th>Company</th><th>Group</th><th>Department</th><th>Mobile Number</th><th>Send to</th>';
+    $h .= '<th class="r">Approved Plan</th><th class="r">Current Charges</th><th class="r">Excess charges</th><th>Actions</th>';
     $h .= '</tr></thead><tbody>';
+
+    // totals per group (from ALL accounts, not only the displayed ones) + grand total
+    $grp_tot = array(); $grand = array('n' => 0, 'plan' => 0.0, 'cur' => 0.0, 'excess' => 0.0);
+    foreach ($accounts as $a) {
+        $gk = trim((string)(isset($a['company_name']) ? $a['company_name'] : '')) . ' / ' . trim((string)$a['group_name']);
+        if (!isset($grp_tot[$gk])) $grp_tot[$gk] = array('n' => 0, 'left' => 0, 'plan' => 0.0, 'cur' => 0.0, 'excess' => 0.0);
+        $grp_tot[$gk]['n']++; $grp_tot[$gk]['left']++;
+        $grp_tot[$gk]['plan'] += (float)$a['plan']; $grp_tot[$gk]['cur'] += (float)$a['cur']; $grp_tot[$gk]['excess'] += (float)$a['excess'];
+        $grand['n']++; $grand['plan'] += (float)$a['plan']; $grand['cur'] += (float)$a['cur']; $grand['excess'] += (float)$a['excess'];
+    }
 
     $n = 0;
     foreach ($accounts as $a) {
         if ($n++ >= $max) break;
+        $gk = trim((string)(isset($a['company_name']) ? $a['company_name'] : '')) . ' / ' . trim((string)$a['group_name']);
         $rcp  = rp_rcp_emp_recipients($a);
         $key  = (string)$a['dm_id'];
         $jkey = rp_e(json_encode($key, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT));
@@ -1224,6 +1779,7 @@ function rp_rcp_emp_table(array $accounts, array $f) {
         $h .= '<td class="strong">' . rp_e($a['account_number']) . '</td>';
         $h .= '<td>' . rp_e($a['employee_id']) . '</td>';
         $h .= '<td>' . rp_e($a['full_name']) . '</td>';
+        $h .= '<td>' . rp_e(isset($a['company_name']) ? $a['company_name'] : '') . '</td>';
         $h .= '<td>' . rp_e($a['group_name']) . '</td>';
         $h .= '<td>' . rp_e($a['department']) . '</td>';
         $h .= '<td>' . rp_e($a['mobile_number']) . '</td>';
@@ -1233,9 +1789,25 @@ function rp_rcp_emp_table(array $accounts, array $f) {
         $h .= '<td class="r strong">₱ ' . number_format((float)$a['excess'], 2) . '</td>';
         $h .= '<td>' . (empty($rcp['to']) ? '' : '<button type="button" class="rp-btn" style="height:2rem;padding:0 .8rem;" onclick="rcpPreviewRow(\'emp\', ' . $jkey . ')">Preview &amp; Send</button>') . '</td>';
         $h .= '</tr>';
+
+        // SUBTOTAL row after the last account of each group
+        $grp_tot[$gk]['left']--;
+        if ($grp_tot[$gk]['left'] === 0) {
+            $h .= '<tr style="background:#f8fafc;font-weight:700;"><td></td><td colspan="8" class="strong">SUBTOTAL GROUP - ' . rp_e($gk) . ' (' . number_format($grp_tot[$gk]['n']) . ' accounts)</td>'
+                . '<td class="r strong">₱ ' . number_format($grp_tot[$gk]['plan'], 2) . '</td>'
+                . '<td class="r strong">₱ ' . number_format($grp_tot[$gk]['cur'], 2) . '</td>'
+                . '<td class="r strong">₱ ' . number_format($grp_tot[$gk]['excess'], 2) . '</td><td></td></tr>';
+        }
     }
-    if (!$accounts) { $h .= '<tr><td colspan="12">No employee accounts found.</td></tr>'; }
-    $h .= '</tbody></table></div>';
+    if (!$accounts) { $h .= '<tr><td colspan="13">No employee accounts found.</td></tr>'; }
+    $h .= '</tbody>';
+    if ($accounts) {
+        $h .= '<tfoot><tr style="background:#f1f5f9;font-weight:700;"><td></td><td colspan="8" class="strong">GRAND TOTAL - ALL COMPANIES (' . number_format($grand['n']) . ' accounts)</td>'
+            . '<td class="r strong">₱ ' . number_format($grand['plan'], 2) . '</td>'
+            . '<td class="r strong">₱ ' . number_format($grand['cur'], 2) . '</td>'
+            . '<td class="r strong">₱ ' . number_format($grand['excess'], 2) . '</td><td></td></tr></tfoot>';
+    }
+    $h .= '</table></div>';
 
     if ($total > $max) {
         $h .= '<p class="rp-muted" style="margin-top:.75rem;">Showing the first ' . number_format($max) . ' of ' . number_format($total) . ' accounts. Use the Group, Department or Search filter to narrow the list.</p>';
@@ -1256,6 +1828,10 @@ function rp_rcp_hub_html(array $f) {
             'grp'        => isset($f['grp']) ? $f['grp'] : '',
             'department' => isset($f['department']) ? $f['department'] : '',
             'q'          => isset($f['q']) ? $f['q'] : '',
+            'search_by'  => isset($f['search_by']) ? $f['search_by'] : 'all',
+            'excess_only' => !empty($f['excess_only']) ? '1' : '',
+            'companies'  => rp_rcp_arr(isset($f['companies']) ? $f['companies'] : array()),
+            'carriers'   => rp_rcp_arr(isset($f['carriers']) ? $f['carriers'] : array()),
         ),
     );
     $json = json_encode($cfg, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
@@ -1282,9 +1858,26 @@ function rp_rcp_hub_html(array $f) {
             <span class="inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-lg text-xs font-bold"><span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span> Ready: <span id="rcpCountReady">0</span></span>
             <span class="inline-flex items-center gap-1.5 px-2.5 py-1 bg-rose-50 text-rose-700 border border-rose-200 rounded-lg text-xs font-bold"><span class="w-2 h-2 rounded-full bg-rose-500"></span> Missing Email: <span id="rcpCountMissing">0</span></span>
             <span class="inline-flex items-center gap-1.5 px-2.5 py-1 bg-gray-100 text-gray-600 border border-gray-200 rounded-lg text-xs font-bold"><span class="w-2 h-2 rounded-full bg-gray-400"></span> No Data: <span id="rcpCountNoData">0</span></span>
+            <span class="inline-flex items-center gap-1.5 px-2.5 py-1 bg-amber-50 text-amber-700 border border-amber-200 rounded-lg text-xs font-bold"><span class="w-2 h-2 rounded-full bg-amber-500"></span> Below ₱1: <span id="rcpCountZero">0</span></span>
         </div>
         <div id="rcpPdfWarn" style="display:none;" class="mb-3 px-4 py-2.5 bg-amber-50 border border-amber-200 text-amber-800 rounded-2xl text-xs font-semibold">
-            The Summary PDF cannot be created because the FPDF library was not found on the server. Emails will be sent without the summary PDF.
+            The Summary PDF cannot be created because the FPDF library was not found on the server. Emails will be sent without the summary PDF (choose Excel format to still attach the summary).
+        </div>
+
+        <div class="mb-3 px-4 py-3 bg-white border border-slate-200 rounded-2xl flex items-center gap-x-6 gap-y-2 flex-wrap">
+            <span class="text-[10px] font-extrabold text-slate-500 uppercase tracking-wider">Send options</span>
+            <label class="inline-flex items-center gap-2 text-xs font-semibold text-gray-700 cursor-pointer">
+                <input type="checkbox" id="rcpOptExcess" onchange="rcpOptChanged()" class="rounded border-gray-300 text-emerald-600">
+                Only with excess charges (skip below &#8369;1.00)
+            </label>
+            <label class="inline-flex items-center gap-2 text-xs font-semibold text-gray-700">
+                Attachment format
+                <select id="rcpOptFmt" class="p-1 border rounded-lg text-[11px] bg-white">
+                    <option value="pdf">PDF</option>
+                    <option value="excel">Excel (.xls)</option>
+                </select>
+            </label>
+            <span class="ml-auto inline-flex items-center gap-1.5 px-2.5 py-1 bg-slate-900 text-white rounded-lg text-xs font-bold">Will send: <span id="rcpCountSend">0</span></span>
         </div>
 
         <div class="border border-gray-200 rounded-2xl overflow-y-auto flex-grow max-h-[48vh] shadow-inner bg-white">
@@ -1351,6 +1944,12 @@ function rp_rcp_hub_html(array $f) {
             <div>
                 <div class="flex justify-between items-center mb-1">
                     <label class="block text-[10px] font-bold text-gray-500 uppercase">Attachments to Include</label>
+                    <label class="flex items-center gap-1 text-[10px] font-bold text-gray-500 uppercase">Format
+                        <select id="rcpPvFmt" onchange="rcpFmtChanged()" class="p-1 border rounded-lg text-[11px] bg-white normal-case">
+                            <option value="pdf">PDF</option>
+                            <option value="excel">Excel (.xls)</option>
+                        </select>
+                    </label>
                     <button type="button" onclick="rcpToggleDm()" class="text-[10px] font-bold text-blue-600 hover:underline">Select / clear all optional files</button>
                 </div>
                 <div id="rcpPvAtt" class="p-2 border rounded-xl bg-gray-50 text-xs space-y-1 max-h-28 overflow-y-auto"></div>
@@ -1489,14 +2088,14 @@ async function rcpOpenReview(type) {
     const keys = Array.from(document.querySelectorAll(cls + ':checked')).map(function (c) { return c.value; });
     if (!keys.length) { alert('Please select at least one ' + (type === 'group' ? 'group' : (type === 'dept' ? 'department' : 'employee')) + '.'); return; }
     rcpDirect = false;
-    if (await rcpLoad(type, keys)) { rcpRenderReview(); document.getElementById('rcpReviewModal').style.display = 'flex'; }
+    if (await rcpLoad(type, keys)) { rcpSyncOpts(); rcpRenderReview(); document.getElementById('rcpReviewModal').style.display = 'flex'; }
 }
 
 // Open the review window for a ready-made list of keys (used by the Debit Masterfile report: key = debit memo id)
 async function rcpOpenReviewKeys(type, keys) {
     if (!keys || !keys.length) { alert('Please select at least one row.'); return; }
     rcpDirect = false;
-    if (await rcpLoad(type, keys)) { rcpRenderReview(); document.getElementById('rcpReviewModal').style.display = 'flex'; }
+    if (await rcpLoad(type, keys)) { rcpSyncOpts(); rcpRenderReview(); document.getElementById('rcpReviewModal').style.display = 'flex'; }
 }
 
 async function rcpPreviewRow(type, key) {
@@ -1506,12 +2105,33 @@ async function rcpPreviewRow(type, key) {
 
 function rcpCloseReview() { document.getElementById('rcpReviewModal').style.display = 'none'; }
 
+function rcpHasExcess(it) { return Number(it.excess || 0) >= 1; }
+function rcpExcessOnly() { const c = document.getElementById('rcpOptExcess'); return !!(c && c.checked); }
+// an email is sent only when it is Ready (data + valid email) and, with "only with excess charges" on, its excess is above zero
+function rcpEligible(it) {
+    if (rcpStatus(it) !== 'ready') return false;
+    if (rcpExcessOnly() && !rcpHasExcess(it)) return false;
+    return true;
+}
+function rcpOptChanged() { rcpRenderReview(); }
+// the "Only with excess charges" send option starts the same as the search filter (checked in the filter = checked here)
+function rcpSyncOpts() {
+    const c = document.getElementById('rcpOptExcess');
+    if (c) c.checked = !!(RCP_CFG.filters && RCP_CFG.filters.excess_only && RCP_CFG.filters.excess_only !== '0');
+}
+
 function rcpCounters() {
-    let r = 0, m = 0, n = 0;
-    rcpItems.forEach(function (it) { const s = rcpStatus(it); if (s === 'ready') r++; else if (s === 'missing') m++; else n++; });
+    let r = 0, m = 0, n = 0, z = 0, send = 0;
+    rcpItems.forEach(function (it) {
+        const s = rcpStatus(it);
+        if (s === 'ready') { r++; if (!rcpHasExcess(it)) z++; } else if (s === 'missing') m++; else n++;
+        if (rcpEligible(it)) send++;
+    });
     document.getElementById('rcpCountReady').innerText = r;
     document.getElementById('rcpCountMissing').innerText = m;
     document.getElementById('rcpCountNoData').innerText = n;
+    document.getElementById('rcpCountZero').innerText = z;
+    document.getElementById('rcpCountSend').innerText = send;
 }
 
 function rcpRenderReview() {
@@ -1523,7 +2143,7 @@ function rcpRenderReview() {
     document.getElementById('rcpThSoa').style.display = anyEmp ? '' : 'none';
     rcpItems.forEach(function (it, idx) {
         const tr = document.createElement('tr');
-        tr.className = 'hover:bg-slate-50/80 transition-colors';
+        tr.className = 'hover:bg-slate-50/80 transition-colors' + (rcpEligible(it) ? '' : ' opacity-50');
         tr.innerHTML =
             '<td class="p-3 align-middle" id="rcpBadge_' + idx + '">' + rcpBadge(rcpStatus(it)) + '</td>' +
             '<td class="p-3 align-middle"><div class="font-bold text-gray-900">' + rcpEsc(it.label) + ' ' + rcpTypeBadge(it) + '</div>' +
@@ -1568,6 +2188,8 @@ function rcpSetField(idx, field, value) {
     rcpItems[idx][field] = value;
     const b = document.getElementById('rcpBadge_' + idx);
     if (b) b.innerHTML = rcpBadge(rcpStatus(rcpItems[idx]));
+    const row = b ? b.parentNode : null;
+    if (row) row.classList.toggle('opacity-50', !rcpEligible(rcpItems[idx]));
     rcpCounters();
 }
 
@@ -1623,20 +2245,37 @@ function rcpShowPreview(idx) {
     document.getElementById('rcpPvFiles').value = '';
     document.getElementById('rcpBtnSave').style.display = rcpDirect ? 'none' : '';
 
+    const fm = document.getElementById('rcpPvFmt');
+    if (fm) fm.value = it.fmt || (document.getElementById('rcpOptFmt') ? document.getElementById('rcpOptFmt').value : 'pdf') || 'pdf';
+    rcpRenderAtt(it);
+
+    rcpSwitchMode('visual');
+    document.getElementById('rcpPreviewModal').style.display = 'flex';
+}
+
+// attachment list; the Summary and Debit Memo files follow the chosen format (PDF / Excel). SOA files always stay PDF.
+function rcpAttName(a, fmt) {
+    if (a.kind === 'summary' || a.kind === 'dm') return String(a.name).replace(/\.(pdf|xls)$/i, fmt === 'excel' ? '.xls' : '.pdf');
+    return a.name;
+}
+function rcpRenderAtt(it) {
+    const fmt = document.getElementById('rcpPvFmt').value;
     let h = '';
     (it.attachments || []).forEach(function (a, i) {
         h += '<label class="flex items-center gap-2 py-0.5 px-1 hover:bg-gray-100 rounded cursor-pointer">' +
              '<input type="checkbox" class="rcp-att rounded border-gray-300 text-blue-600" data-i="' + i + '"' + (a.checked ? ' checked' : '') + '>' +
-             '<span class="font-medium text-gray-700">' + rcpEsc(a.name) + '</span>' +
+             '<span class="font-medium text-gray-700">' + rcpEsc(rcpAttName(a, fmt)) + '</span>' +
              (a.kind === 'summary' ? '<span class="text-[9px] font-bold text-emerald-600 bg-emerald-50 border border-emerald-200 rounded px-1.5">SUMMARY REPORT</span>' : '') +
              (a.kind === 'soa' ? '<span class="text-[9px] font-bold text-blue-600 bg-blue-50 border border-blue-200 rounded px-1.5">SOA</span>' : '') +
              (a.kind === 'dm' && it.type === 'emp' ? '<span class="text-[9px] font-bold text-purple-600 bg-purple-50 border border-purple-200 rounded px-1.5">DEBIT MEMO</span>' : '') +
              '</label>';
     });
     document.getElementById('rcpPvAtt').innerHTML = h || '<span class="text-gray-400 italic">No attachments.</span>';
-
-    rcpSwitchMode('visual');
-    document.getElementById('rcpPreviewModal').style.display = 'flex';
+}
+function rcpFmtChanged() {
+    const it = rcpItems[rcpCur];
+    document.querySelectorAll('#rcpPvAtt .rcp-att').forEach(function (b) { it.attachments[b.getAttribute('data-i')].checked = b.checked; });
+    rcpRenderAtt(it);
 }
 
 function rcpToggleDm() {
@@ -1657,6 +2296,7 @@ function rcpReadPreview() {
         it.attachments[b.getAttribute('data-i')].checked = b.checked;
     });
     it.extra_files = Array.from(document.getElementById('rcpPvFiles').files || []);
+    it.fmt = document.getElementById('rcpPvFmt').value;
     return it;
 }
 
@@ -1700,6 +2340,7 @@ async function rcpSendAll() {
         if (!all.length) { alert('There are no emails to send for these filters.'); return; }
         rcpItems = all;
         document.getElementById('rcpPdfWarn').style.display = pdfOk ? 'none' : 'block';
+        rcpSyncOpts();
         rcpRenderReview();
         document.getElementById('rcpReviewModal').style.display = 'flex';
     } catch (err) {
@@ -1709,14 +2350,15 @@ async function rcpSendAll() {
 }
 
 function rcpProceed() {
-    const ready = rcpItems.filter(function (it) { return rcpStatus(it) === 'ready'; });
-    if (!ready.length) { alert('There is nothing ready to send. Check the recipient emails.'); return; }
+    const ready = rcpItems.filter(rcpEligible);
+    if (!ready.length) { alert(rcpExcessOnly() ? 'There is nothing to send: no ready email has excess charges of ₱1.00 or more.' : 'There is nothing ready to send. Check the recipient emails.'); return; }
     const skipped = rcpItems.length - ready.length;
     const nG = ready.filter(function (x) { return x.type === 'group'; }).length;
     const nD = ready.filter(function (x) { return x.type === 'dept'; }).length;
     const nE = ready.filter(function (x) { return x.type === 'emp'; }).length;
     const msg = 'Send ' + ready.length + ' email(s)?\n' + nG + ' President, ' + nD + ' BU Admin / Coordinator, ' + nE + ' Employee' +
-        (skipped ? '\n' + skipped + ' will be skipped (missing email / no data).' : '');
+        (skipped ? '\n' + skipped + ' will be skipped (missing email / no data' + (rcpExcessOnly() ? ' / below ₱1 excess' : '') + ').' : '') +
+        '\nAttachment format: ' + (document.getElementById('rcpOptFmt').value === 'excel' ? 'Excel' : 'PDF');
     if (!confirm(msg)) return;
     rcpCloseReview();
     rcpDispatch(ready);
@@ -1757,7 +2399,11 @@ async function rcpDispatch(items) {
         fd.append('include_summary', it.attachments.some(function (a) { return a.kind === 'summary' && a.checked; }) ? '1' : '0');
         fd.append('dm_ids', it.attachments.filter(function (a) { return a.kind === 'dm' && a.checked; }).map(function (a) { return a.dm_id; }).join(','));
         fd.append('soa_files', JSON.stringify(it.attachments.filter(function (a) { return a.kind === 'soa' && a.checked; }).map(function (a) { return a.name; })));
-        Object.keys(RCP_CFG.filters).forEach(function (k) { fd.append(k, RCP_CFG.filters[k]); });
+        fd.append('attach_format', it.fmt || document.getElementById('rcpOptFmt').value || 'pdf');
+        Object.keys(RCP_CFG.filters).forEach(function (k) {
+            const v = RCP_CFG.filters[k];
+            if (Array.isArray(v)) { v.forEach(function (x) { fd.append(k + '[]', x); }); } else { fd.append(k, v); }
+        });
         (it.extra_files || []).forEach(function (f) { fd.append('additional_attachments[]', f); });
 
         try {
@@ -1821,7 +2467,7 @@ RCPHUB;
 
 function rp_rcp_breakdown(array $accounts, $f = null) {
     if (!is_array($f)) {
-        $f = array('start_date' => '', 'end_date' => '', 'grp' => '', 'department' => '', 'q' => '');
+        $f = array('start_date' => '', 'end_date' => '', 'grp' => '', 'department' => '', 'q' => '', 'search_by' => 'all', 'excess_only' => '', 'companies' => array(), 'carriers' => array());
     }
 
     $group_targets = rp_rcp_targets($accounts, 'group');
@@ -1835,9 +2481,10 @@ function rp_rcp_breakdown(array $accounts, $f = null) {
 
     $h  = '<section class="rp-panel rp-card" style="margin-bottom:1.5rem;display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;">'
         . '<div><h3 style="margin:0;">Send all emails</h3>'
-        . '<p class="rp-muted" style="margin:.25rem 0 0;">' . number_format($n_group) . ' President(s) &bull; ' . number_format($n_dept) . ' BU Admin / Coordinator (departments) &bull; ' . number_format($n_emp) . ' Employee(s), using the filters above.</p></div>'
+        . '<p class="rp-muted" style="margin:.25rem 0 0;">' . number_format($n_group) . ' Company President email(s) &bull; ' . number_format($n_dept) . ' BU Admin email(s) (department / group / company) &bull; ' . number_format($n_emp) . ' Employee(s), using the filters above.</p></div>'
         . '<button type="button" class="rp-btn rp-btn-primary" onclick="rcpSendAll()"><i class="las la-paper-plane" aria-hidden="true"></i> Send All (President, BU Admin &amp; Employee)</button>'
         . '</section>';
+    $h .= rp_rcp_tree_table($accounts, $f);
     $h .= rp_rcp_table('group', $group_targets, $f);
     $h .= rp_rcp_table('dept',  $dept_targets,  $f);
     $h .= rp_rcp_emp_table($accounts, $f);
