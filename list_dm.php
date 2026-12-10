@@ -7,6 +7,7 @@ require_once 'config.php';
 require_once 'main.php';
 require_once 'email_template.php';
 require_once 'dm_period.php';
+require_once __DIR__ . '/org_mapping.php';
 
 if (!isset($_SESSION['user_id'])) {
     header("Location: login.php");
@@ -17,6 +18,54 @@ if (!isset($conn) && isset($pdo)) {
     $conn = $pdo;
 } elseif (!isset($pdo) && isset($conn)) {
     $pdo = $conn;
+}
+org_set_pdo($conn);   // President / BU Admin mapping (Email Mapping > Companies / Groups & Departments)
+
+if (!function_exists('dm_recipients')) {
+    // TO / CC from the Account Mapping.
+    //   active + email   -> employee            | active, no email -> BU Admin (department > group > company), else President
+    //   resigned         -> BU Admin, else President (President in CC)
+    // President(s) come from the Companies tab, BU Admin(s) from the Groups & Departments tab. The old per-account
+    // columns are only used while nothing is mapped. TO holds ONE address; every other recipient goes to CC.
+    function dm_recipients($row) {
+        $out = ['to' => '', 'cc' => ''];
+        if (!$row) return $out;
+        $employee  = trim((string)($row['email_address'] ?? ''));
+        $org       = org_lookup($row);
+        $legacy_a  = trim((string)($row['bu_admin_coordinator_email'] ?? ($row['bu_admin_email'] ?? '')));
+        $legacy_p  = trim((string)($row['president_email'] ?? ''));
+        $bu_admins  = !empty($org['bu_admins'])  ? $org['bu_admins']  : ($legacy_a !== '' ? [$legacy_a] : []);
+        $presidents = !empty($org['presidents']) ? $org['presidents'] : ($legacy_p !== '' ? [$legacy_p] : []);
+        $others    = preg_split('/[;,\s]+/', (string)($row['other_cc'] ?? ''), -1, PREG_SPLIT_NO_EMPTY);
+        $resigned  = strtolower(trim((string)($row['employee_status'] ?? 'active'))) === 'resigned';
+
+        if ($resigned) {
+            $to_list = !empty($bu_admins) ? $bu_admins : $presidents;
+            $cc      = array_merge($presidents, $others);
+        } else {
+            $to_list = ($employee !== '') ? [$employee] : (!empty($bu_admins) ? $bu_admins : $presidents);
+            $cc      = $others;
+        }
+        $to = '';
+        $extra = [];
+        foreach ($to_list as $e) {
+            $e = trim((string)$e);
+            if ($e === '') continue;
+            if ($to === '' && filter_var($e, FILTER_VALIDATE_EMAIL)) { $to = $e; } else { $extra[] = $e; }
+        }
+        if ($to === '' && !empty($to_list)) { $to = trim((string)$to_list[0]); $extra = array_slice($to_list, 1); }   // keep it visible so it can be corrected
+        $seen = [strtolower($to) => true];
+        $cc_clean = [];
+        foreach (array_merge($extra, $cc) as $e) {
+            $e = trim((string)$e);
+            if ($e === '' || isset($seen[strtolower($e)]) || !filter_var($e, FILTER_VALIDATE_EMAIL)) continue;
+            $seen[strtolower($e)] = true;
+            $cc_clean[] = $e;
+        }
+        $out['to'] = $to;
+        $out['cc'] = implode(', ', $cc_clean);
+        return $out;
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -50,36 +99,6 @@ if (isset($_GET['action'])) {
             echo json_encode(['status' => 'error', 'message' => 'Server error: ' . $err['message']]);
         }
     });
-
-    // TO / CC from the Account Mapping: active -> employee email; resigned -> BU Admin Coordinator (President in CC)
-    function dm_recipients($row) {
-        $out = ['to' => '', 'cc' => ''];
-        if (!$row) return $out;
-        $employee  = trim((string)($row['email_address'] ?? ''));
-        $bu_admin  = trim((string)($row['bu_admin_coordinator_email'] ?? ($row['bu_admin_email'] ?? '')));
-        $president = trim((string)($row['president_email'] ?? ''));
-        $others    = preg_split('/[;,\s]+/', (string)($row['other_cc'] ?? ''), -1, PREG_SPLIT_NO_EMPTY);
-        $resigned  = strtolower(trim((string)($row['employee_status'] ?? 'active'))) === 'resigned';
-
-        if ($resigned) {
-            $to = $bu_admin !== '' ? $bu_admin : $president;
-            $cc = array_merge([$president], $others);
-        } else {
-            $to = $employee !== '' ? $employee : ($bu_admin !== '' ? $bu_admin : $president);
-            $cc = $others;
-        }
-        $seen = [strtolower($to) => true];
-        $cc_clean = [];
-        foreach ($cc as $e) {
-            $e = trim($e);
-            if ($e === '' || isset($seen[strtolower($e)]) || !filter_var($e, FILTER_VALIDATE_EMAIL)) continue;
-            $seen[strtolower($e)] = true;
-            $cc_clean[] = $e;
-        }
-        $out['to'] = $to;
-        $out['cc'] = implode(', ', $cc_clean);
-        return $out;
-    }
 
     function getDefaultEmailContent($account_number, $company, $recipient_name = '', $employee_id = '', $mobile_number = '', $data_coverage = 'As of current billing', $approved_plan_display = '0.00', $current_charges_display = '0.00', $final_dm_val = '0.00') {
         if (function_exists('getEmailTemplate')) {
@@ -762,6 +781,14 @@ $selected_companies = isset($_GET['companies'])
     ? array_map('trim', (array)$_GET['companies'])
     : [];
 
+// Account Type (Account Mapping) + readiness filters
+$selected_types = isset($_GET['types'])
+    ? array_values(array_unique(array_filter(array_map('trim', (array)$_GET['types']), 'strlen')))
+    : [];
+$f_complete = !empty($_GET['f_complete']);   // valid email + has data
+$f_soa      = !empty($_GET['f_soa']);        // has a matching SOA
+$f_excess   = !empty($_GET['f_excess']);     // excess charges of PHP 1.00 or more
+
 
 // =====================================================
 // 2. VALIDATE DATE INPUTS
@@ -1066,6 +1093,56 @@ if (!empty($selected_companies)) {
 
 
 // =====================================================
+// 10b. ACCOUNT TYPE / SOA / EXCESS / COMPLETE DETAILS
+// =====================================================
+
+$has_type_col = false;
+try { $has_type_col = (bool)$conn->query("SHOW COLUMNS FROM account_emails LIKE 'account_type'")->fetch(); } catch (Throwable $e) {}
+
+if (!empty($selected_types) && $has_type_col) {
+    $typePh = [];
+    foreach ($selected_types as $i => $tp) { $typePh[] = ":type_{$i}"; $params["type_{$i}"] = $tp; }
+    $whereClause .= "
+        AND TRIM(dm.account_number) IN (
+            SELECT TRIM(ae_t.account_number) FROM account_emails ae_t
+            WHERE TRIM(ae_t.account_type) IN (" . implode(', ', $typePh) . ")
+        )
+    ";
+}
+if ($f_soa)    { $whereClause .= " AND sub.matched_soa_count > 0 "; }
+if ($f_excess) { $whereClause .= " AND sub.filtered_total >= 1 "; }
+
+if ($f_complete) {
+    // Complete = has data in the range AND a valid recipient email (same rule the email sending uses)
+    $candStmt = $conn->prepare("
+        SELECT dm.dm_id, dm.account_number
+        FROM debit_memos dm
+        INNER JOIN ({$filteredSubQuery}) sub ON dm.dm_id = sub.dm_id
+        {$whereClause}
+    ");
+    $candStmt->execute($params);
+    $cand_rows = $candStmt->fetchAll(PDO::FETCH_ASSOC);
+
+    $cand_accs = [];
+    foreach ($cand_rows as $cr) { $cand_accs[trim((string)$cr['account_number'])] = true; }
+    $ok_accs = [];
+    foreach (array_chunk(array_keys($cand_accs), 800) as $chunk) {
+        $mst = $conn->prepare("SELECT * FROM account_emails WHERE TRIM(account_number) IN (" . implode(',', array_fill(0, count($chunk), '?')) . ")");
+        $mst->execute($chunk);
+        foreach ($mst->fetchAll(PDO::FETCH_ASSOC) as $ae) {
+            $rcp_f = dm_recipients($ae);
+            if ($rcp_f['to'] !== '' && filter_var($rcp_f['to'], FILTER_VALIDATE_EMAIL)) { $ok_accs[trim((string)$ae['account_number'])] = true; }
+        }
+    }
+    $ok_ids = [];
+    foreach ($cand_rows as $cr) {
+        if (isset($ok_accs[trim((string)$cr['account_number'])])) $ok_ids[] = (int)$cr['dm_id'];
+    }
+    $whereClause .= !empty($ok_ids) ? " AND dm.dm_id IN (" . implode(',', $ok_ids) . ") " : " AND 1=0 ";
+}
+
+
+// =====================================================
 // 11. COUNT QUERY
 // =====================================================
 
@@ -1174,6 +1251,14 @@ ob_start();
     }
     #dmListTable { table-layout: fixed; width: 100%; }
     #dmListTable th, #dmListTable td { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+    /* Filters dropdown: tighter list. The 32px height above also hit the checkboxes, which made every row tall. */
+    #unifiedFilterMenu { padding: 0.75rem !important; }
+    #unifiedFilterMenu > div + div { margin-top: 0.6rem !important; }
+    #unifiedFilterMenu input[type="checkbox"] { height: 14px !important; width: 14px !important; min-width: 14px; padding: 0 !important; }
+    #unifiedFilterMenu label.flex { padding-top: 2px !important; padding-bottom: 2px !important; gap: 0.4rem !important; }
+    #unifiedFilterMenu .space-y-1 > * + *, #unifiedFilterMenu .space-y-1\.5 > * + * { margin-top: 0.15rem !important; }
+    #unifiedFilterMenu .grid { gap: 0.1rem 0.5rem !important; }
 </style>
 
 <div class="fixed-layout-container p-2">
@@ -1330,6 +1415,47 @@ ob_start();
                             </div>
                         </div>
 
+                        <!-- SECTION 4: ACCOUNT TYPE (from Account Mapping) -->
+                        <div class="space-y-1.5">
+                            <label class="block text-[9px] font-bold text-slate-400 uppercase tracking-wider border-b pb-1">Account Type</label>
+                            <div class="grid grid-cols-2 gap-1.5 pt-1">
+                                <?php
+                                $types_list = [];
+                                try {
+                                    $types_list = $conn->query("SELECT DISTINCT TRIM(account_type) AS t FROM account_emails WHERE account_type IS NOT NULL AND TRIM(account_type) <> '' ORDER BY t ASC")->fetchAll(PDO::FETCH_COLUMN);
+                                } catch (Throwable $e) { $types_list = []; }
+                                foreach ($types_list as $tp):
+                                ?>
+                                    <label class="flex items-center gap-2 text-[10px] text-gray-700 cursor-pointer hover:bg-slate-50 p-1 rounded">
+                                        <input type="checkbox" name="types[]" value="<?= htmlspecialchars($tp, ENT_QUOTES, 'UTF-8') ?>" <?= in_array($tp, $selected_types, true) ? 'checked' : '' ?> class="rounded border-gray-300 text-slate-800 focus:ring-0">
+                                        <span class="font-medium"><?= htmlspecialchars($tp, ENT_QUOTES, 'UTF-8') ?></span>
+                                    </label>
+                                <?php endforeach; ?>
+                                <?php if (empty($types_list)): ?>
+                                    <p class="col-span-2 text-[10px] text-gray-400">None found. Set the Account Type in Account Mapping.</p>
+                                <?php endif; ?>
+                            </div>
+                        </div>
+
+                        <!-- SECTION 5: READY TO SEND -->
+                        <div class="space-y-1.5">
+                            <label class="block text-[9px] font-bold text-slate-400 uppercase tracking-wider border-b pb-1">Ready to send</label>
+                            <div class="space-y-1 pt-1">
+                                <label class="flex items-center gap-2 text-[10px] text-gray-700 cursor-pointer hover:bg-slate-50 p-1 rounded">
+                                    <input type="checkbox" name="f_complete" value="1" <?= $f_complete ? 'checked' : '' ?> class="rounded border-gray-300 text-slate-800 focus:ring-0">
+                                    <span class="font-medium">Only complete details (valid email + has data)</span>
+                                </label>
+                                <label class="flex items-center gap-2 text-[10px] text-gray-700 cursor-pointer hover:bg-slate-50 p-1 rounded">
+                                    <input type="checkbox" name="f_soa" value="1" <?= $f_soa ? 'checked' : '' ?> class="rounded border-gray-300 text-slate-800 focus:ring-0">
+                                    <span class="font-medium">Only with SOA</span>
+                                </label>
+                                <label class="flex items-center gap-2 text-[10px] text-gray-700 cursor-pointer hover:bg-slate-50 p-1 rounded">
+                                    <input type="checkbox" name="f_excess" value="1" <?= $f_excess ? 'checked' : '' ?> class="rounded border-gray-300 text-slate-800 focus:ring-0">
+                                    <span class="font-medium">Only with excess charges (skip below &#8369;1.00)</span>
+                                </label>
+                            </div>
+                        </div>
+
                         <!-- APPLY BUTTON INSIDE DROPDOWN -->
                         <div class="pt-2 border-t flex gap-2">
                             <button type="submit" class="w-full bg-slate-800 text-white py-1.5 rounded-md text-[10px] font-bold hover:bg-slate-900 transition-all shadow-xs">
@@ -1364,6 +1490,12 @@ ob_start();
         <?php foreach ($selected_companies as $company): ?>
             <input type="hidden" name="companies[]" value="<?= htmlspecialchars($company, ENT_QUOTES, 'UTF-8') ?>">
         <?php endforeach; ?>
+        <?php foreach ($selected_types as $tp_h): ?>
+            <input type="hidden" name="types[]" value="<?= htmlspecialchars($tp_h, ENT_QUOTES, 'UTF-8') ?>">
+        <?php endforeach; ?>
+        <?php foreach (['f_complete' => $f_complete, 'f_soa' => $f_soa, 'f_excess' => $f_excess] as $fk => $fv): if ($fv): ?>
+            <input type="hidden" name="<?= $fk ?>" value="1">
+        <?php endif; endforeach; ?>
 
     <span class="text-[11px] font-bold text-gray-500 uppercase">Show</span>
     <select name="limit" onchange="dmSubmit(this.form)" class="px-1 py-1 border rounded-md text-xs bg-gray-50">
@@ -1383,7 +1515,11 @@ ob_start();
         'start_date' => $start_date,
         'end_date'   => $end_date,
         'telcos'     => $selected_telcos,
-        'companies'  => $selected_companies
+        'companies'  => $selected_companies,
+        'types'      => $selected_types,
+        'f_complete' => $f_complete ? 1 : null,
+        'f_soa'      => $f_soa ? 1 : null,
+        'f_excess'   => $f_excess ? 1 : null
     ]);
     ?>
     <a href="?page=1&<?= $query_params ?>" class="px-3 py-1 text-xs text-gray-500 bg-white border border-gray-300 rounded-l-md hover:bg-gray-100">First</a>
@@ -1412,7 +1548,11 @@ $current_params = [
     'end_date' => $end_date,
     'limit' => $limit_input,
     'telcos' => $selected_telcos,
-    'companies' => $selected_companies
+    'companies' => $selected_companies,
+    'types' => $selected_types,
+    'f_complete' => $f_complete ? 1 : null,
+    'f_soa' => $f_soa ? 1 : null,
+    'f_excess' => $f_excess ? 1 : null
 ];
 $base_query = http_build_query($current_params);
 ?>

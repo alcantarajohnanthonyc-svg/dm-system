@@ -326,7 +326,28 @@ function rp_mf_soa_map($conn, array $rows) {
     return $map;
 }
 
-function rp_mf_group_rows(array $rows, array $soa_map) {
+// Account Type of each account, from the Account Mapping (Email Mapping > Accounts)
+function rp_mf_type_map($conn, array $rows) {
+    $accs = array();
+    foreach ($rows as $r) {
+        $a = trim((string)(isset($r['account_number']) ? $r['account_number'] : ''));
+        if ($a !== '') $accs[$a] = true;
+    }
+    $map = array();
+    foreach (array_chunk(array_keys($accs), 800) as $chunk) {
+        try {
+            $st = $conn->prepare("SELECT TRIM(account_number) AS a, TRIM(account_type) AS t FROM account_emails
+                                  WHERE account_type IS NOT NULL AND TRIM(account_type) <> '' AND TRIM(account_number) IN (" . implode(',', array_fill(0, count($chunk), '?')) . ")");
+            $st->execute($chunk);
+            foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $r) { $map[$r['a']] = $r['t']; }
+        } catch (Throwable $e) {
+            return $map;   // account_type column not created yet
+        }
+    }
+    return $map;
+}
+
+function rp_mf_group_rows(array $rows, array $soa_map, array $type_map = array()) {
     $numeric_fields = array(
         'approved_plan', 'phone_amortization', 'debit_adj', 'credit_adj',
         'other_charges', 'local_call_text', 'ndd_charges', 'idd_charges',
@@ -342,6 +363,7 @@ function rp_mf_group_rows(array $rows, array $soa_map) {
         if (!isset($groups[$key])) {
             $groups[$key] = array(
                 'account_number' => $account,
+                'account_type' => isset($type_map[$account]) ? $type_map[$account] : '',
                 'dm_company' => array(),
                 'assignee_name' => array(),
                 'carrier_name' => array(),
@@ -426,7 +448,7 @@ function rp_mf_group_rows(array $rows, array $soa_map) {
 
 function rp_mf_export_row(array $row, array $numeric_columns) {
     $values = array(
-        $row['coverage_text'], $row['account_number'], $row['dm_company'],
+        $row['coverage_text'], $row['account_number'], $row['dm_company'], isset($row['account_type']) ? $row['account_type'] : '',
         $row['assignee_name'], $row['carrier_name'], $row['mobile_number']
     );
     foreach ($numeric_columns as $column) $values[] = (float)($row[$column[2]] ?? 0);
@@ -630,7 +652,7 @@ $f = array(
     'companies'      => rp_rcp_arr(isset($_GET['companies']) ? $_GET['companies'] : array()),
     'carriers'       => rp_rcp_arr(isset($_GET['carriers']) ? $_GET['carriers'] : array()),
     // Debit Masterfile filters (Filters dropdown)
-    'mf_search_by'   => in_array(rp_get('mf_search_by'), array('account_number', 'mobile_number', 'company', 'assignee'), true) ? rp_get('mf_search_by') : 'all',
+    'mf_search_by'   => in_array(rp_get('mf_search_by'), array('account_number', 'mobile_number', 'company'), true) ? rp_get('mf_search_by') : 'all',
     'mf_companies'   => rp_rcp_arr(isset($_GET['mf_companies']) ? $_GET['mf_companies'] : array()),
     'mf_carriers'    => rp_rcp_arr(isset($_GET['mf_carriers']) ? $_GET['mf_carriers'] : array()),
     'mf_types'       => rp_rcp_arr(isset($_GET['mf_types']) ? $_GET['mf_types'] : array()),
@@ -675,7 +697,7 @@ $mf_num_cols = array(
     array('Processed DM', '#93C47D', 'debit_memo_details'),
 );
 $mf_headers = array_merge(
-    array('Coverage Date', 'Account Number', 'Company', 'Assignee', 'Carrier / Telco', 'Mobile Number'),
+    array('Coverage Date', 'Account Number', 'Company', 'Account Type', 'Assignee', 'Carrier / Telco', 'Mobile Number'),
     array_column($mf_num_cols, 0),
     array('System Generated DM', 'Difference', 'Approved Plan - MSF (GLOBE) / MRC (SMART)', 'Debit Memo - Column 1', 'Add Ons', 'Final DM (Processed DM - Add Ons)', 'SOA')
 );
@@ -684,13 +706,13 @@ if ($report === 'masterfile' && $action === 'export') {
     try {
         list($mf_where, $mf_params) = rp_masterfile_where($f);
         $raw_rows = rp_all($conn, "SELECT $mf_cols $mf_from $mf_where ORDER BY dmi.coverage_start ASC", $mf_params);
-        $grouped_rows = rp_mf_group_rows($raw_rows, rp_mf_soa_map($conn, $raw_rows));
+        $grouped_rows = rp_mf_group_rows($raw_rows, rp_mf_soa_map($conn, $raw_rows), rp_mf_type_map($conn, $raw_rows));
         $export_rows = array();
         foreach ($grouped_rows as $row) $export_rows[] = rp_mf_export_row($row, $mf_num_cols);
 
         $numeric_columns = array_merge(
-            range(6, 5 + count($mf_num_cols)),
-            range(6 + count($mf_num_cols), 11 + count($mf_num_cols))
+            range(7, 6 + count($mf_num_cols)),
+            range(7 + count($mf_num_cols), 12 + count($mf_num_cols))
         );
         rp_xml_excel(
             'Debit_Memo_Report_' . date('Y-m-d_His') . '.xls',
@@ -700,7 +722,6 @@ if ($report === 'masterfile' && $action === 'export') {
                 'COMPANY: ' . (!empty($f['mf_companies']) ? implode(', ', $f['mf_companies']) : ($f['company'] !== '' ? $f['company'] : 'ALL COMPANIES')),
                 'CARRIER: ' . (!empty($f['mf_carriers']) ? implode(', ', $f['mf_carriers']) : ($f['carrier_name'] !== '' ? $f['carrier_name'] : 'ALL CARRIERS')),
                 'ACCOUNT TYPE: ' . (!empty($f['mf_types']) ? implode(', ', $f['mf_types']) : 'ALL'),
-                'ASSIGNEE: ' . (!empty($f['mf_assignees']) ? implode(', ', $f['mf_assignees']) : 'ALL'),
                 'SEARCH: ' . ($f['q'] !== '' ? $f['q'] : 'ALL'),
                 'COVERAGE: ' . (($f['start_date'] !== '' || $f['end_date'] !== '') ? ($f['start_date'] . ' to ' . $f['end_date']) : 'ANY')
             ),
@@ -724,7 +745,6 @@ try {
     if ($report === 'masterfile') {
         $opt['companies'] = rp_col($conn, "SELECT DISTINCT company FROM debit_memos WHERE company IS NOT NULL AND company != '' ORDER BY company ASC");
         $opt['carriers']  = rp_col($conn, "SELECT DISTINCT carrier_name FROM debit_memo_items WHERE carrier_name IS NOT NULL AND carrier_name != '' ORDER BY carrier_name ASC");
-        $opt['assignees'] = rp_col($conn, "SELECT DISTINCT TRIM(assignee_name) AS a FROM debit_memos WHERE assignee_name IS NOT NULL AND TRIM(assignee_name) != '' ORDER BY a ASC");
         try {   // Account Type is set in Email Mapping (Accounts tab)
             $opt['account_types'] = rp_col($conn, "SELECT DISTINCT TRIM(account_type) AS t FROM account_emails WHERE account_type IS NOT NULL AND TRIM(account_type) != '' ORDER BY t ASC");
         } catch (Throwable $e) { $opt['account_types'] = array(); }
@@ -843,7 +863,7 @@ try {
                     AND dm.account_number IN ($account_placeholders)
                     ORDER BY dmi.coverage_start DESC", array_merge($params, $page_accounts));
                 $mf_soa = rp_mf_soa_map($conn, $raw_rows);
-                $rows = rp_mf_group_rows($raw_rows, $mf_soa);
+                $rows = rp_mf_group_rows($raw_rows, $mf_soa, rp_mf_type_map($conn, $raw_rows));
             }
         }
 
@@ -1598,6 +1618,7 @@ body > .flex-1.flex.flex-col.overflow-y-auto > main {
                             <th scope="col" style="background:#FFE599;">Coverage Date</th>
                             <th scope="col" style="background:#4A86E8;">Account Number</th>
                             <th scope="col" style="background:#4A86E8;">Company</th>
+                            <th scope="col" style="background:#4A86E8;">Account Type</th>
                             <th scope="col" style="background:#4A86E8;">Assignee</th>
                             <th scope="col" style="background:#4A86E8;">Carrier / Telco</th>
                             <th scope="col" style="background:#93C47D;">Mobile Number</th>
@@ -1634,6 +1655,7 @@ body > .flex-1.flex.flex-col.overflow-y-auto > main {
                                 <td><?= rp_e($coverage_text) ?></td>
                                 <td class="strong"><?= rp_e(isset($row['account_number']) ? $row['account_number'] : 'N/A') ?></td>
                                 <td class="strong clip" style="color:var(--teal-deep);" title="<?= rp_e(isset($row['dm_company']) ? $row['dm_company'] : '') ?>"><?= rp_e(isset($row['dm_company']) ? $row['dm_company'] : 'N/A') ?></td>
+                                <td><?= rp_e(!empty($row['account_type']) ? $row['account_type'] : '') ?></td>
                                 <td><?= rp_e(isset($row['assignee_name']) ? $row['assignee_name'] : 'N/A') ?></td>
                                 <td><?= rp_e(isset($row['carrier_name']) ? $row['carrier_name'] : 'N/A') ?></td>
                                 <td><?= rp_e(isset($row['mobile_number']) ? $row['mobile_number'] : 'N/A') ?></td>

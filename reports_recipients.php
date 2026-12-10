@@ -257,7 +257,7 @@ function rp_rcp_targets(array $accounts, $type) {
         $dp = rp_rcp_label_part($a['department'], '(No department)');
 
         if ($type === 'group') {
-            $key = $co;
+            $key = strtolower($co);
             if (!isset($t[$key])) $t[$key] = $init($key, $co, 'company', $co, '', '');
             if (!empty($a['org_pres'])) {
                 foreach ($a['org_pres'] as $p) {
@@ -370,11 +370,16 @@ function rp_rcp_node_add(array &$n, array $a) {
 function rp_rcp_node_new() { return array('n' => 0, 'cur' => 0.0, 'plan' => 0.0, 'excess' => 0.0); }
 
 function rp_rcp_tree(array $accounts) {
-    $tree = array();
+    $tree = array(); $cl = array(); $gl = array(); $dl = array();
     foreach ($accounts as $a) {
-        $c = rp_rcp_label_part(isset($a['company_name']) ? $a['company_name'] : '', '(No company)');
-        $g = rp_rcp_label_part($a['group_name'], '(No group)');
-        $d = rp_rcp_label_part($a['department'], '(No department)');
+        // "Bounty Plus Inc." and "BOUNTY PLUS INC." are the same company: keep the first spelling seen
+        $c0 = rp_rcp_label_part(isset($a['company_name']) ? $a['company_name'] : '', '(No company)'); $ck = strtolower($c0);
+        $g0 = rp_rcp_label_part($a['group_name'], '(No group)');                                       $gk = strtolower($g0);
+        $d0 = rp_rcp_label_part($a['department'], '(No department)');                                 $dk = strtolower($d0);
+        if (!isset($cl[$ck])) $cl[$ck] = $c0;
+        if (!isset($gl[$ck][$gk])) $gl[$ck][$gk] = $g0;
+        if (!isset($dl[$ck][$gk][$dk])) $dl[$ck][$gk][$dk] = $d0;
+        $c = $cl[$ck]; $g = $gl[$ck][$gk]; $d = $dl[$ck][$gk][$dk];
         if (!isset($tree[$c])) $tree[$c] = array('t' => rp_rcp_node_new(), 'groups' => array());
         if (!isset($tree[$c]['groups'][$g])) $tree[$c]['groups'][$g] = array('t' => rp_rcp_node_new(), 'depts' => array());
         if (!isset($tree[$c]['groups'][$g]['depts'][$d])) $tree[$c]['groups'][$g]['depts'][$d] = array('t' => rp_rcp_node_new(), 'accounts' => array());
@@ -1382,39 +1387,115 @@ function rp_rcp_workbook_xml(array $meta, array $accounts) {
     $x .= $style('GtI', array('bold' => 1, 'color' => '#FFFFFF', 'fill' => '#0F172A', 'h' => 'Right', 'fmt' => '#,##0'));
     $x .= $style('GtM', array('bold' => 1, 'color' => '#FFFFFF', 'fill' => '#0F172A', 'h' => 'Right', 'fmt' => '#,##0.00'));
     // data sheet
+    $x .= $style('Aux',   array('size' => 9, 'color' => '#94A3B8'));
     $x .= $style('Cell',  array());
     $x .= $style('Money', array('h' => 'Right', 'fmt' => '#,##0.00'));
     $x .= '</Styles>';
 
     // ---------------- Sheet 1: Pivot ----------------
     $tree = rp_rcp_tree($accounts);
-    $x .= '<Worksheet ss:Name="Pivot"><Table>';
-    $x .= '<Column ss:Width="330"/><Column ss:Width="70"/><Column ss:Width="105"/><Column ss:Width="105"/><Column ss:Width="105"/>';
+    // rows of the pivot (needed for the filter range): company + group + department rows, + grand total
+    $n_pivot = 0;
+    foreach ($tree as $co_) { $n_pivot++; foreach ($co_['groups'] as $gr_) { $n_pivot++; $n_pivot += count($gr_['depts']); } }
+    if ($n_pivot > 0) $n_pivot++;
+    $hdr_row = count($meta) + 2;
+    $filter = function ($sheet, $r1, $r2, $cols) {
+        $rng = 'R' . $r1 . 'C1:R' . $r2 . 'C' . $cols;
+        return array('<Names><NamedRange ss:Name="_FilterDatabase" ss:RefersTo="=' . $sheet . '!' . $rng . '" ss:Hidden="1"/></Names>',
+                     '<WorksheetOptions xmlns="urn:schemas-microsoft-com:office:excel"><ProtectObjects>False</ProtectObjects><ProtectScenarios>False</ProtectScenarios></WorksheetOptions>'
+                     . '<AutoFilter x:Range="' . $rng . '" xmlns="urn:schemas-microsoft-com:office:excel"></AutoFilter>');
+    };
+    $pf = $filter('Pivot', $hdr_row, $hdr_row + $n_pivot, 9);
+
+    // ---------------- Sheet 1: Summary (flat) ----------------
+    // One row per Department and EVERY row carries its Company and Group, so filtering by Company / Group / Department
+    // simply works, and the TOTAL row (SUBTOTAL) adds up exactly the rows that are shown.
+    $sum_rows = array();
+    foreach ($tree as $c => $co) {
+        foreach ($co['groups'] as $g => $gr) {
+            foreach ($gr['depts'] as $d => $dp) { $sum_rows[] = array($c, $g, $d, $dp['t']); }
+        }
+    }
+    $s_last = max(5, 4 + count($sum_rows));
+    $sf = $filter('Summary', 4, 4 + count($sum_rows), 7);
+    $g_sum = rp_rcp_node_new();
+    foreach ($sum_rows as $sr) { $g_sum['n'] += $sr[3]['n']; $g_sum['plan'] += $sr[3]['plan']; $g_sum['cur'] += $sr[3]['cur']; $g_sum['excess'] += $sr[3]['excess']; }
+    $x .= '<Worksheet ss:Name="Summary">' . $sf[0] . '<Table>';
+    $x .= '<Column ss:Width="190"/><Column ss:Width="190"/><Column ss:Width="260"/><Column ss:Width="70"/><Column ss:Width="105"/><Column ss:Width="105"/><Column ss:Width="105"/>';
+    $x .= '<Row ss:Height="24"><Cell ss:StyleID="Title"><Data ss:Type="String">' . $esc(isset($meta[0]) ? $meta[0] : 'Excess Charges Report') . '</Data></Cell></Row>';
+    $x .= '<Row><Cell ss:StyleID="Meta"><Data ss:Type="String">' . $esc('Use the filter arrows in the header row (Company / Group / Department). The TOTAL row follows your filter. Other sheets: "Pivot" = nested view with subtotals, "Data" = one row per account.') . '</Data></Cell></Row>';
+    $x .= '<Row ss:Height="22"><Cell ss:StyleID="Gt"><Data ss:Type="String">TOTAL OF THE ROWS SHOWN</Data></Cell><Cell ss:StyleID="Gt"><Data ss:Type="String"></Data></Cell><Cell ss:StyleID="Gt"><Data ss:Type="String"></Data></Cell>'
+        . '<Cell ss:StyleID="GtI" ss:Formula="=SUBTOTAL(109,R5C4:R' . $s_last . 'C4)"><Data ss:Type="Number">' . (int)$g_sum['n'] . '</Data></Cell>'
+        . '<Cell ss:StyleID="GtM" ss:Formula="=SUBTOTAL(109,R5C5:R' . $s_last . 'C5)"><Data ss:Type="Number">' . $n2($g_sum['plan']) . '</Data></Cell>'
+        . '<Cell ss:StyleID="GtM" ss:Formula="=SUBTOTAL(109,R5C6:R' . $s_last . 'C6)"><Data ss:Type="Number">' . $n2($g_sum['cur']) . '</Data></Cell>'
+        . '<Cell ss:StyleID="GtM" ss:Formula="=SUBTOTAL(109,R5C7:R' . $s_last . 'C7)"><Data ss:Type="Number">' . $n2($g_sum['excess']) . '</Data></Cell></Row>';
+    $x .= '<Row ss:Height="24">';
+    foreach (array('Company', 'Group', 'Department', 'Accounts', 'Approved Plan', 'Current Charges', 'Excess Charges') as $h_) {
+        $x .= '<Cell ss:StyleID="Head"><Data ss:Type="String">' . $h_ . '</Data></Cell>';
+    }
+    $x .= '</Row>';
+    foreach ($sum_rows as $sr) {
+        $x .= '<Row><Cell ss:StyleID="Cell"><Data ss:Type="String">' . $esc($sr[0]) . '</Data></Cell><Cell ss:StyleID="Cell"><Data ss:Type="String">' . $esc($sr[1]) . '</Data></Cell>'
+            . '<Cell ss:StyleID="Cell"><Data ss:Type="String">' . $esc($sr[2]) . '</Data></Cell>'
+            . '<Cell ss:StyleID="DpI"><Data ss:Type="Number">' . (int)$sr[3]['n'] . '</Data></Cell>'
+            . '<Cell ss:StyleID="Money"><Data ss:Type="Number">' . $n2($sr[3]['plan']) . '</Data></Cell>'
+            . '<Cell ss:StyleID="Money"><Data ss:Type="Number">' . $n2($sr[3]['cur']) . '</Data></Cell>'
+            . '<Cell ss:StyleID="Money"><Data ss:Type="Number">' . $n2($sr[3]['excess']) . '</Data></Cell></Row>';
+    }
+    $x .= '</Table>' . $sf[1] . '</Worksheet>';
+    $x .= '<Worksheet ss:Name="Pivot">' . $pf[0] . '<Table>';
+    $x .= '<Column ss:Width="330"/><Column ss:Width="70"/><Column ss:Width="105"/><Column ss:Width="105"/><Column ss:Width="105"/>'
+        . '<Column ss:Width="80"/><Column ss:Width="160"/><Column ss:Width="160"/><Column ss:Width="190"/><Column ss:Width="45"/>';
     foreach ($meta as $i => $line) {
         $x .= '<Row' . ($i === 0 ? ' ss:Height="24"' : '') . '><Cell ss:StyleID="' . ($i === 0 ? 'Title' : 'Meta') . '"><Data ss:Type="String">' . $esc($line) . '</Data></Cell></Row>';
     }
-    $x .= '<Row/>';
+    // TOTAL row (above the header, not part of the filter): sums the rows that are still visible after filtering.
+    // It adds up the most detailed level that is visible (Department, else Group, else Company) so nothing is counted twice.
+    $r1 = $hdr_row + 1; $r2 = $hdr_row + $n_pivot;
+    $tot_cell = function ($col, $val, $is_int) use ($r1, $r2, $n2) {
+        $vis = "R{$r1}C10:R{$r2}C10"; $lvl = "R{$r1}C6:R{$r2}C6"; $m = "R{$r1}C{$col}:R{$r2}C{$col}";
+        $sp = function ($level, $with) use ($vis, $lvl, $m) { return 'SUMPRODUCT(' . $vis . '*(' . $lvl . '="' . $level . '")' . ($with ? '*' . $m : '') . ')'; };
+        $f = '=IF(' . $sp('Department', 0) . '>0,' . $sp('Department', 1) . ',IF(' . $sp('Group', 0) . '>0,' . $sp('Group', 1) . ',' . $sp('Company', 1) . '))';
+        return '<Cell ss:StyleID="' . ($is_int ? 'GtI' : 'GtM') . '" ss:Formula="' . htmlspecialchars($f, ENT_QUOTES | ENT_XML1, 'UTF-8') . '"><Data ss:Type="Number">' . ($is_int ? (int)$val : $n2($val)) . '</Data></Cell>';
+    };
+    $g_all = rp_rcp_node_new();
+    foreach ($tree as $co_) { $g_all['n'] += $co_['t']['n']; $g_all['plan'] += $co_['t']['plan']; $g_all['cur'] += $co_['t']['cur']; $g_all['excess'] += $co_['t']['excess']; }
+    if ($n_pivot > 0) {
+        $x .= '<Row ss:Height="22"><Cell ss:StyleID="Gt"><Data ss:Type="String">TOTAL OF THE ROWS SHOWN (changes when you filter)</Data></Cell>'
+            . $tot_cell(2, $g_all['n'], true) . $tot_cell(3, $g_all['plan'], false) . $tot_cell(4, $g_all['cur'], false) . $tot_cell(5, $g_all['excess'], false) . '</Row>';
+    } else {
+        $x .= '<Row/>';
+    }
     $x .= '<Row ss:Height="24"><Cell ss:StyleID="HeadL"><Data ss:Type="String">Company / Group / Department</Data></Cell>'
         . '<Cell ss:StyleID="Head"><Data ss:Type="String">Accounts</Data></Cell><Cell ss:StyleID="Head"><Data ss:Type="String">Approved Plan</Data></Cell>'
-        . '<Cell ss:StyleID="Head"><Data ss:Type="String">Current Charges</Data></Cell><Cell ss:StyleID="Head"><Data ss:Type="String">Excess Charges</Data></Cell></Row>';
-    $prow = function ($p, $label, array $n) use (&$x, $esc, $n2) {
+        . '<Cell ss:StyleID="Head"><Data ss:Type="String">Current Charges</Data></Cell><Cell ss:StyleID="Head"><Data ss:Type="String">Excess Charges</Data></Cell>'
+        . '<Cell ss:StyleID="Head"><Data ss:Type="String">Level</Data></Cell><Cell ss:StyleID="Head"><Data ss:Type="String">Company</Data></Cell>'
+        . '<Cell ss:StyleID="Head"><Data ss:Type="String">Group</Data></Cell><Cell ss:StyleID="Head"><Data ss:Type="String">Department</Data></Cell>'
+        . '<Cell ss:StyleID="Aux"><Data ss:Type="String">Shown</Data></Cell></Row>';
+    // columns F-I (Level / Company / Group / Department) are the filter keys: use the arrows in the header row to filter the pivot
+    $prow = function ($p, $label, array $n, $lvl, $c, $g, $d) use (&$x, $esc, $n2) {
         $x .= '<Row><Cell ss:StyleID="' . $p . '"><Data ss:Type="String">' . $esc($label) . '</Data></Cell>'
             . '<Cell ss:StyleID="' . $p . 'I"><Data ss:Type="Number">' . (int)$n['n'] . '</Data></Cell>'
             . '<Cell ss:StyleID="' . $p . 'M"><Data ss:Type="Number">' . $n2($n['plan']) . '</Data></Cell>'
             . '<Cell ss:StyleID="' . $p . 'M"><Data ss:Type="Number">' . $n2($n['cur']) . '</Data></Cell>'
-            . '<Cell ss:StyleID="' . $p . 'M"><Data ss:Type="Number">' . $n2($n['excess']) . '</Data></Cell></Row>';
+            . '<Cell ss:StyleID="' . $p . 'M"><Data ss:Type="Number">' . $n2($n['excess']) . '</Data></Cell>'
+            . '<Cell ss:StyleID="Aux"><Data ss:Type="String">' . $esc($lvl) . '</Data></Cell>'
+            . '<Cell ss:StyleID="Aux"><Data ss:Type="String">' . $esc($c) . '</Data></Cell>'
+            . '<Cell ss:StyleID="Aux"><Data ss:Type="String">' . $esc($g) . '</Data></Cell>'
+            . '<Cell ss:StyleID="Aux"><Data ss:Type="String">' . $esc($d) . '</Data></Cell>'
+            . '<Cell ss:StyleID="Aux" ss:Formula="=SUBTOTAL(103,RC1)"><Data ss:Type="Number">1</Data></Cell></Row>';   // 1 = row visible, 0 = hidden by the filter
     };
     $grand = rp_rcp_node_new();
     foreach ($tree as $c => $co) {
-        $prow('Co', $c, $co['t']);
+        $prow('Co', $c, $co['t'], 'Company', $c, '', '');
         foreach ($co['groups'] as $g => $gr) {
-            $prow('Gr', $g, $gr['t']);
-            foreach ($gr['depts'] as $d => $dp) { $prow('Dp', $d, $dp['t']); }
+            $prow('Gr', $g, $gr['t'], 'Group', $c, $g, '');
+            foreach ($gr['depts'] as $d => $dp) { $prow('Dp', $d, $dp['t'], 'Department', $c, $g, $d); }
         }
         $grand['n'] += $co['t']['n']; $grand['plan'] += $co['t']['plan']; $grand['cur'] += $co['t']['cur']; $grand['excess'] += $co['t']['excess'];
     }
-    if ($grand['n'] > 0) $prow('Gt', count($tree) > 1 ? 'GRAND TOTAL - ALL COMPANIES' : 'GRAND TOTAL', $grand);
-    $x .= '</Table></Worksheet>';
+    if ($grand['n'] > 0) $prow('Gt', count($tree) > 1 ? 'GRAND TOTAL - ALL COMPANIES' : 'GRAND TOTAL', $grand, 'Total', '', '', '');
+    $x .= '</Table>' . $pf[1] . '</Worksheet>';
 
     // ---------------- Sheet 2: Data ----------------
     $cols = array(
@@ -1428,8 +1509,23 @@ function rp_rcp_workbook_xml(array $meta, array $accounts) {
         foreach ($rows as $r) { $o[] = ($r['name'] !== '' ? $r['name'] : $r['email']); }
         return implode(', ', $o);
     };
-    $x .= '<Worksheet ss:Name="Data"><Table>';
+    $df = $filter('Data', 2, 2 + count($accounts), count($cols));
+    $x .= '<Worksheet ss:Name="Data">' . $df[0] . '<Table>';
     foreach ($cols as $c) { $x .= '<Column ss:Width="' . $c[1] . '"/>'; }
+    // TOTAL row (above the header): follows the filter
+    $last = max(3, 2 + count($accounts));
+    $x .= '<Row ss:Height="22">';
+    foreach ($cols as $i => $col) {
+        if ($i === 0)      { $x .= '<Cell ss:StyleID="Gt"><Data ss:Type="String">TOTAL OF THE ROWS SHOWN</Data></Cell>'; }
+        elseif ($i === 4)  { $x .= '<Cell ss:StyleID="GtI" ss:Formula="=SUBTOTAL(103,R3C5:R' . $last . 'C5)"><Data ss:Type="Number">' . count($accounts) . '</Data></Cell>'; }
+        elseif (!empty($col[2])) {
+            $tot = 0.0;
+            foreach ($accounts as $a) { $tot += (float)($i === 8 ? $a['plan'] : ($i === 9 ? $a['cur'] : $a['excess'])); }
+            $x .= '<Cell ss:StyleID="GtM" ss:Formula="=SUBTOTAL(109,R3C' . ($i + 1) . ':R' . $last . 'C' . ($i + 1) . ')"><Data ss:Type="Number">' . $n2($tot) . '</Data></Cell>';
+        }
+        else               { $x .= '<Cell ss:StyleID="Gt"><Data ss:Type="String"></Data></Cell>'; }
+    }
+    $x .= '</Row>';
     $x .= '<Row ss:Height="24">';
     foreach ($cols as $c) { $x .= '<Cell ss:StyleID="Head"><Data ss:Type="String">' . $esc($c[0]) . '</Data></Cell>'; }
     $x .= '</Row>';
@@ -1454,7 +1550,7 @@ function rp_rcp_workbook_xml(array $meta, array $accounts) {
             }
         }
     }
-    $x .= '</Table></Worksheet></Workbook>';
+    $x .= '</Table>' . $df[1] . '</Worksheet></Workbook>';
     return $x;
 }
 
@@ -1465,7 +1561,7 @@ function rp_rcp_export(array $accounts, array $f, $role) {
         'Company: ' . $list(isset($f['companies']) ? $f['companies'] : array()) . '   |   Group: ' . ($f['grp'] !== '' ? $f['grp'] : 'All') . '   |   Department: ' . ($f['department'] !== '' ? $f['department'] : 'All'),
         'Telco / Carrier: ' . $list(isset($f['carriers']) ? $f['carriers'] : array()) . '   |   Only with excess charges (PHP 1.00 up): ' . (!empty($f['excess_only']) ? 'Yes' : 'No'),
         'Coverage: ' . (($f['start_date'] !== '' || $f['end_date'] !== '') ? ($f['start_date'] . ' to ' . $f['end_date']) : 'Any date'),
-        'Sheet "Pivot" = summary per Company > Group > Department.  Sheet "Data" = one row per account.',
+        'Sheets: "Summary" = per Department (filter by Company / Group / Department, the TOTAL follows the filter), "Pivot" = nested Company > Group > Department with subtotals, "Data" = one row per account.',
     );
     $xml = rp_rcp_workbook_xml($meta, $accounts);
 
@@ -1480,7 +1576,7 @@ function rp_rcp_export(array $accounts, array $f, $role) {
 // Same workbook as an e-mail attachment (President / BU Admin summary)
 function rp_rcp_generate_summary_excel($type, array $target, $coverage) {
     $titles = rp_rcp_summary_title($type, $target);
-    $meta = array($titles[0], $titles[1], 'Coverage: ' . $coverage, 'Generated: ' . date('M d, Y g:i A'), 'Sheet "Pivot" = summary.  Sheet "Data" = one row per account.');
+    $meta = array($titles[0], $titles[1], 'Coverage: ' . $coverage, 'Generated: ' . date('M d, Y g:i A'), 'Sheets: "Summary" (filterable), "Pivot" (nested with subtotals), "Data" (one row per account).');
     $tmp = tempnam(sys_get_temp_dir(), 'sum_xls_');
     file_put_contents($tmp, rp_rcp_workbook_xml($meta, $target['accounts']));
     return array('path' => $tmp, 'name' => rp_rcp_summary_name($type, $target, 'excel'), 'type' => 'application/vnd.ms-excel');
@@ -1532,12 +1628,12 @@ function rp_mf_filters(array $f, array $opt) {
     $sb  = $g('mf_search_by') !== '' ? $g('mf_search_by') : 'all';
     $sel = array(
         'mf_companies' => rp_rcp_arr($g('mf_companies')), 'mf_carriers' => rp_rcp_arr($g('mf_carriers')),
-        'mf_types' => rp_rcp_arr($g('mf_types')), 'mf_assignees' => rp_rcp_arr($g('mf_assignees')),
+        'mf_types' => rp_rcp_arr($g('mf_types')),
     );
     $active = 0;
     foreach ($sel as $v) { if (!empty($v)) $active++; }
 
-    $fields = array('all' => 'All Fields', 'account_number' => 'Account Number', 'mobile_number' => 'Mobile Number', 'company' => 'Company', 'assignee' => 'Assignee');
+    $fields = array('all' => 'All Fields', 'account_number' => 'Account Number', 'mobile_number' => 'Mobile Number', 'company' => 'Company');
     $checks = function ($name, array $all, array $selected) {
         if (empty($all)) return '<p class="rcpf-none">None found.</p>';
         $h = '';
@@ -1563,7 +1659,6 @@ function rp_mf_filters(array $f, array $opt) {
     $h .= '<div class="rcpf-sec"><b>Account type</b><div class="rcpf-list">' . $checks('mf_types', $opt['account_types'], $sel['mf_types']) . '</div></div>';
     $h .= '<div class="rcpf-sec"><b>Company / Branch</b><div class="rcpf-list">' . $checks('mf_companies', $opt['companies'], $sel['mf_companies']) . '</div></div>';
     $h .= '<div class="rcpf-sec"><b>Carrier / Telco</b><div class="rcpf-list">' . $checks('mf_carriers', $opt['carriers'], $sel['mf_carriers']) . '</div></div>';
-    $h .= '<div class="rcpf-sec"><b>Assignee</b><div class="rcpf-list">' . $checks('mf_assignees', $opt['assignees'], $sel['mf_assignees']) . '</div></div>';
     $h .= '<button type="submit" name="action" value="view" class="rcpf-apply">Apply Filters</button>';
     $h .= '</div></div>';
 
@@ -1758,8 +1853,8 @@ function rp_rcp_emp_table(array $accounts, array $f) {
     // totals per group (from ALL accounts, not only the displayed ones) + grand total
     $grp_tot = array(); $grand = array('n' => 0, 'plan' => 0.0, 'cur' => 0.0, 'excess' => 0.0);
     foreach ($accounts as $a) {
-        $gk = trim((string)(isset($a['company_name']) ? $a['company_name'] : '')) . ' / ' . trim((string)$a['group_name']);
-        if (!isset($grp_tot[$gk])) $grp_tot[$gk] = array('n' => 0, 'left' => 0, 'plan' => 0.0, 'cur' => 0.0, 'excess' => 0.0);
+        $gl = trim((string)(isset($a['company_name']) ? $a['company_name'] : '')) . ' / ' . trim((string)$a['group_name']); $gk = strtolower($gl);
+        if (!isset($grp_tot[$gk])) $grp_tot[$gk] = array('label' => $gl, 'n' => 0, 'left' => 0, 'plan' => 0.0, 'cur' => 0.0, 'excess' => 0.0);
         $grp_tot[$gk]['n']++; $grp_tot[$gk]['left']++;
         $grp_tot[$gk]['plan'] += (float)$a['plan']; $grp_tot[$gk]['cur'] += (float)$a['cur']; $grp_tot[$gk]['excess'] += (float)$a['excess'];
         $grand['n']++; $grand['plan'] += (float)$a['plan']; $grand['cur'] += (float)$a['cur']; $grand['excess'] += (float)$a['excess'];
@@ -1768,7 +1863,7 @@ function rp_rcp_emp_table(array $accounts, array $f) {
     $n = 0;
     foreach ($accounts as $a) {
         if ($n++ >= $max) break;
-        $gk = trim((string)(isset($a['company_name']) ? $a['company_name'] : '')) . ' / ' . trim((string)$a['group_name']);
+        $gk = strtolower(trim((string)(isset($a['company_name']) ? $a['company_name'] : '')) . ' / ' . trim((string)$a['group_name']));
         $rcp  = rp_rcp_emp_recipients($a);
         $key  = (string)$a['dm_id'];
         $jkey = rp_e(json_encode($key, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT));
@@ -1793,7 +1888,7 @@ function rp_rcp_emp_table(array $accounts, array $f) {
         // SUBTOTAL row after the last account of each group
         $grp_tot[$gk]['left']--;
         if ($grp_tot[$gk]['left'] === 0) {
-            $h .= '<tr style="background:#f8fafc;font-weight:700;"><td></td><td colspan="8" class="strong">SUBTOTAL GROUP - ' . rp_e($gk) . ' (' . number_format($grp_tot[$gk]['n']) . ' accounts)</td>'
+            $h .= '<tr style="background:#f8fafc;font-weight:700;"><td></td><td colspan="8" class="strong">SUBTOTAL GROUP - ' . rp_e($grp_tot[$gk]['label']) . ' (' . number_format($grp_tot[$gk]['n']) . ' accounts)</td>'
                 . '<td class="r strong">₱ ' . number_format($grp_tot[$gk]['plan'], 2) . '</td>'
                 . '<td class="r strong">₱ ' . number_format($grp_tot[$gk]['cur'], 2) . '</td>'
                 . '<td class="r strong">₱ ' . number_format($grp_tot[$gk]['excess'], 2) . '</td><td></td></tr>';
@@ -2484,10 +2579,41 @@ function rp_rcp_breakdown(array $accounts, $f = null) {
         . '<p class="rp-muted" style="margin:.25rem 0 0;">' . number_format($n_group) . ' Company President email(s) &bull; ' . number_format($n_dept) . ' BU Admin email(s) (department / group / company) &bull; ' . number_format($n_emp) . ' Employee(s), using the filters above.</p></div>'
         . '<button type="button" class="rp-btn rp-btn-primary" onclick="rcpSendAll()"><i class="las la-paper-plane" aria-hidden="true"></i> Send All (President, BU Admin &amp; Employee)</button>'
         . '</section>';
-    $h .= rp_rcp_tree_table($accounts, $f);
-    $h .= rp_rcp_table('group', $group_targets, $f);
-    $h .= rp_rcp_table('dept',  $dept_targets,  $f);
-    $h .= rp_rcp_emp_table($accounts, $f);
+    $panes = array(
+        'rcpPaneTree' => array('Report by Company &gt; Group &gt; Department', '',                                   rp_rcp_tree_table($accounts, $f)),
+        'rcpPanePres' => array('Presidents (by Company)',                        number_format(count($group_targets)), rp_rcp_table('group', $group_targets, $f)),
+        'rcpPaneBu'   => array('BU Admins (by Department / Group / Company)',    number_format(count($dept_targets)),  rp_rcp_table('dept',  $dept_targets,  $f)),
+        'rcpPaneEmp'  => array('Totals by Employee',                             number_format(count($accounts)),      rp_rcp_emp_table($accounts, $f)),
+    );
+    $h .= '<style>
+.rcp-tabs{display:flex;flex-wrap:wrap;gap:.35rem;border-bottom:1px solid var(--line);margin:0 0 1rem}
+.rcp-tab{border:1px solid transparent;border-bottom:0;background:transparent;padding:.6rem 1rem;border-radius:12px 12px 0 0;font:inherit;font-size:.8125rem;font-weight:700;color:#64748b;cursor:pointer;margin-bottom:-1px}
+.rcp-tab:hover{color:var(--ink)}
+.rcp-tab.on{background:#fff;color:#0f766e;border-color:var(--line)}
+.rcp-tab i{font-style:normal;margin-left:.4rem;background:#e2e8f0;color:#334155;border-radius:999px;font-size:.65rem;padding:.05rem .45rem}
+.rcp-tab.on i{background:#ccfbf1;color:#0f766e}
+.rcp-pane[hidden]{display:none}
+</style>';
+    $h .= '<div class="rcp-tabs" role="tablist">';
+    $first = true;
+    foreach ($panes as $id => $p) {
+        $h .= '<button type="button" role="tab" class="rcp-tab' . ($first ? ' on' : '') . '" data-pane="' . $id . '" onclick="rcpTab(\'' . $id . '\')">' . $p[0] . ($p[1] !== '' ? ' <i>' . $p[1] . '</i>' : '') . '</button>';
+        $first = false;
+    }
+    $h .= '</div>';
+    $first = true;
+    foreach ($panes as $id => $p) {
+        $h .= '<div class="rcp-pane" id="' . $id . '"' . ($first ? '' : ' hidden') . '>' . $p[2] . '</div>';
+        $first = false;
+    }
+    $h .= '<script>
+function rcpTab(id){
+  document.querySelectorAll(".rcp-pane").forEach(function(p){p.hidden=(p.id!==id);});
+  document.querySelectorAll(".rcp-tab").forEach(function(b){b.classList.toggle("on",b.getAttribute("data-pane")===id);});
+  try{sessionStorage.setItem("rcpTab",id);}catch(e){}
+}
+(function(){try{var t=sessionStorage.getItem("rcpTab");if(t&&document.getElementById(t))rcpTab(t);}catch(e){}})();
+</script>';
     $h .= rp_rcp_hub_html($f);
     return $h;
 }
