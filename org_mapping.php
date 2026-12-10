@@ -124,3 +124,76 @@ if (!function_exists('org_presidents_of')) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// ONE SPELLING PER VALUE.  "Bounty Plus Inc." / "BOUNTY PLUS INC." / "bounty  plus inc." are the same value.
+// The spelling used the most in the Account Mapping is the canonical one; new values are upper-cased
+// (Account Type: Title Case) so the same name can never be typed in two different ways.
+// ---------------------------------------------------------------------------
+if (!function_exists('org_canon_lists')) {
+    function org_canon_lists($pdo = null, $reload = false)
+    {
+        static $cache = null;
+        if ($cache !== null && !$reload) return $cache;
+        $pdo = $pdo ?: org_set_pdo();
+        $cache = array('account_type' => array(), 'company' => array(), 'group_name' => array(), 'department' => array());
+        if (!$pdo) return $cache;
+        foreach (array_keys($cache) as $f) {
+            $variants = array();   // norm => [spelling => count]
+            $add = function ($v, $n) use (&$variants) {
+                $v = trim(preg_replace('/\s+/', ' ', (string)$v));
+                if ($v === '') return;
+                $k = org_norm($v);
+                $variants[$k][$v] = (isset($variants[$k][$v]) ? $variants[$k][$v] : 0) + (int)$n;
+            };
+            try {
+                $q = $pdo->query("SELECT MIN(TRIM(`$f`)) AS v, COUNT(*) AS n FROM account_emails
+                                  WHERE `$f` IS NOT NULL AND TRIM(`$f`) <> '' GROUP BY BINARY TRIM(`$f`)");
+                foreach ($q->fetchAll(PDO::FETCH_ASSOC) as $r) { $add($r['v'], $r['n']); }
+            } catch (Throwable $e) {}
+            if ($f === 'company') {   // companies that only exist in the President / BU Admin mapping
+                try {
+                    foreach ($pdo->query("SELECT company FROM org_company_presidents UNION SELECT company FROM org_unit_admins")->fetchAll(PDO::FETCH_COLUMN) as $c) { $add($c, 0); }
+                } catch (Throwable $e) {}
+            }
+            foreach ($variants as $k => $sp) {
+                $list = array();
+                foreach ($sp as $spelling => $n) { $list[] = array($spelling, $n, preg_match_all('/[A-Z]/', $spelling)); }
+                usort($list, function ($a, $b) {
+                    if ($a[1] !== $b[1]) return $b[1] - $a[1];          // most used
+                    if ($a[2] !== $b[2]) return $b[2] - $a[2];          // then more capitals
+                    return strcmp($a[0], $b[0]);
+                });
+                $cache[$f][$k] = $list[0][0];
+            }
+        }
+        return $cache;
+    }
+}
+if (!function_exists('org_field_options')) {
+    // values for the dropdowns, one spelling each
+    function org_field_options($pdo, $field)
+    {
+        $lists = org_canon_lists($pdo);
+        $vals = isset($lists[$field]) ? array_values($lists[$field]) : array();
+        if ($field === 'account_type') {
+            foreach (array('Corporate', 'Retail') as $d) { if (!isset($lists['account_type'][org_norm($d)])) $vals[] = $d; }
+        }
+        usort($vals, 'strnatcasecmp');
+        return $vals;
+    }
+}
+if (!function_exists('org_canonical')) {
+    function org_canonical($pdo, $field, $value)
+    {
+        $v = trim(preg_replace('/\s+/', ' ', (string)$value));
+        if ($v === '') return '';
+        $lists = org_canon_lists($pdo);
+        $k = org_norm($v);
+        if (isset($lists[$field][$k])) return $lists[$field][$k];
+        // a brand new value
+        if ($field === 'account_type') {
+            return function_exists('mb_convert_case') ? mb_convert_case(mb_strtolower($v, 'UTF-8'), MB_CASE_TITLE, 'UTF-8') : ucwords(strtolower($v));
+        }
+        return function_exists('mb_strtoupper') ? mb_strtoupper($v, 'UTF-8') : strtoupper($v);
+    }
+}

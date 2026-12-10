@@ -21,6 +21,15 @@ if (!isset($conn) && isset($pdo)) {
 }
 org_set_pdo($conn);   // President / BU Admin mapping (Email Mapping > Companies / Groups & Departments)
 
+// COMPANY: the Account Mapping is the master. The company written on the debit memo is only used when the account has none there.
+$coJoin = ''; $coExpr = 'dm.company';
+try {
+    if ($conn->query("SHOW COLUMNS FROM account_emails LIKE 'company'")->fetch()) {
+        $coJoin = " LEFT JOIN (SELECT TRIM(account_number) AS acc, MAX(NULLIF(TRIM(company), '')) AS company FROM account_emails GROUP BY TRIM(account_number)) aec ON aec.acc = TRIM(dm.account_number) ";
+        $coExpr = "COALESCE(aec.company, NULLIF(TRIM(dm.company), ''), '')";
+    }
+} catch (Throwable $e) {}
+
 if (!function_exists('dm_recipients')) {
     // TO / CC from the Account Mapping.
     //   active + email   -> employee            | active, no email -> BU Admin (department > group > company), else President
@@ -987,7 +996,7 @@ $whereClause = " WHERE 1=1 ";
 
 $searchFields = [
     'account_number' => 'dm.account_number',
-    'company'        => 'dm.company',
+    'company'        => $coExpr,
     'carrier'        => 'sub.carrier_names'
 ];
 
@@ -1019,7 +1028,7 @@ if ($search !== '') {
         $whereClause .= "
             AND (
                 dm.account_number LIKE :search_account
-                OR dm.company LIKE :search_company
+                OR {$coExpr} LIKE :search_company
                 OR sub.carrier_names LIKE :search_carrier
 
                 OR EXISTS (
@@ -1085,7 +1094,7 @@ if (!empty($selected_companies)) {
     }
 
     $whereClause .= "
-        AND dm.company IN (
+        AND {$coExpr} IN (
             " . implode(', ', $companyPlaceholders) . "
         )
     ";
@@ -1118,6 +1127,7 @@ if ($f_complete) {
         SELECT dm.dm_id, dm.account_number
         FROM debit_memos dm
         INNER JOIN ({$filteredSubQuery}) sub ON dm.dm_id = sub.dm_id
+        {$coJoin}
         {$whereClause}
     ");
     $candStmt->execute($params);
@@ -1156,6 +1166,8 @@ $countSql = "
     ) sub
         ON dm.dm_id = sub.dm_id
 
+    {$coJoin}
+
     {$whereClause}
 ";
 
@@ -1189,7 +1201,7 @@ $sort_dir = (
 
 $sort_map = [
     '1'          => 'dm.account_number',
-    '2'          => 'dm.company',
+    '2'          => $coExpr,
     '3'          => 'sub.carrier_names',
     '4'          => 'sub.start_date',
     '5'          => 'sub.filtered_total',
@@ -1206,6 +1218,7 @@ $order_col = $sort_map[$sort_by] ?? 'dm.created_at';
 $sql = "
     SELECT
         dm.*,
+        {$coExpr} AS company,
 
         sub.carrier_names,
         sub.start_date,
@@ -1222,6 +1235,8 @@ $sql = "
         {$filteredSubQuery}
     ) sub
         ON dm.dm_id = sub.dm_id
+
+    {$coJoin}
 
     {$whereClause}
 
@@ -1401,7 +1416,7 @@ ob_start();
                             <label class="block text-[9px] font-bold text-slate-400 uppercase tracking-wider border-b pb-1">Company</label>
                             <div class="space-y-1 max-h-36 overflow-y-auto pr-1 pt-1">
                                 <?php 
-                                $comp_stmt = $conn->query("SELECT DISTINCT company FROM debit_memos WHERE company IS NOT NULL AND company != '' ORDER BY company ASC");
+                                $comp_stmt = $conn->query("SELECT DISTINCT {$coExpr} AS company FROM debit_memos dm {$coJoin} WHERE {$coExpr} <> '' ORDER BY company ASC");
                                 $all_companies = $comp_stmt->fetchAll(PDO::FETCH_COLUMN);
                                 $selected_companies = isset($_GET['companies']) ? (array)$_GET['companies'] : [];
                                 foreach($all_companies as $comp): 

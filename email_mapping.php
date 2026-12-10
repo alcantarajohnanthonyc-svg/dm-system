@@ -64,7 +64,7 @@ require_once __DIR__ . '/org_mapping.php';
 if (!function_exists('org_load_view')) {
     function org_load_view(PDO $pdo)
     {
-        $view = array('companies' => array(), 'presidents' => array(), 'admins' => array(), 'no_company' => 0);
+        $view = array('companies' => array(), 'presidents' => array(), 'admins' => array(), 'no_company' => 0, 'mismatch' => array());
         $touch = function (&$view, $c, $g, $d, $n) {
             $nc = org_norm($c); $ng = org_norm($g); $nd = org_norm($d);
             if (!isset($view['companies'][$nc])) $view['companies'][$nc] = array('label' => $c, 'n' => 0, 'groups' => array());
@@ -86,6 +86,16 @@ if (!function_exists('org_load_view')) {
                 if ($r['c'] === '') $view['no_company'] += (int)$r['n'];
                 $touch($view, $r['c'], $r['g'], $r['d'], (int)$r['n']);
             }
+            // accounts whose Company in the mapping is a different company than on the debit memo (letter case does not count)
+            try {
+                $mq = $pdo->query("SELECT TRIM(ae.account_number) AS acc, TRIM(ae.company) AS mc, MAX(TRIM(dm.company)) AS dc
+                                   FROM account_emails ae INNER JOIN debit_memos dm ON TRIM(dm.account_number) = TRIM(ae.account_number)
+                                   WHERE TRIM(COALESCE(ae.company,'')) <> '' AND TRIM(COALESCE(dm.company,'')) <> ''
+                                   GROUP BY TRIM(ae.account_number), TRIM(ae.company)");
+                foreach ($mq->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                    if (org_norm($r['mc']) !== org_norm($r['dc'])) $view['mismatch'][] = $r;
+                }
+            } catch (Throwable $e) {}
             foreach ($pdo->query("SELECT * FROM org_company_presidents ORDER BY id")->fetchAll(PDO::FETCH_ASSOC) as $r) {
                 $view['presidents'][org_norm($r['company'])][] = array('name' => trim((string)$r['president_name']), 'email' => trim((string)$r['president_email']));
                 $touch($view, trim($r['company']), '', '', 0);
@@ -203,6 +213,16 @@ if (!function_exists('org_render_companies')) {
         if ($view['no_company'] > 0) {
             echo '<div class="mb-4 px-4 py-3 bg-amber-50 border border-amber-200 text-amber-800 rounded-xl text-xs"><strong>' . number_format($view['no_company']) . '</strong> account(s) have no Company yet. '
                . 'Press <em>Sync Accounts</em> in the Accounts tab to pull the company from the debit memos, or use <em>Bulk Assign</em>.</div>';
+        }
+
+        if (!empty($view['mismatch'])) {
+            echo '<details class="mb-4 border border-amber-200 bg-amber-50 rounded-xl"><summary class="px-4 py-3 text-xs text-amber-800 font-semibold cursor-pointer">'
+               . number_format(count($view['mismatch'])) . ' account(s) have a different Company in the Account Mapping than on the debit memo. The Account Mapping is used everywhere (click to see)</summary>'
+               . '<div class="px-4 pb-3 overflow-x-auto"><table class="min-w-full text-xs"><thead class="text-amber-900 uppercase"><tr><th class="text-left py-1 pr-4">Account</th><th class="text-left py-1 pr-4">Company in Account Mapping</th><th class="text-left py-1">Company on the debit memo</th></tr></thead><tbody>';
+            foreach (array_slice($view['mismatch'], 0, 200) as $r) {
+                echo '<tr class="border-t border-amber-100"><td class="py-1 pr-4 font-mono">' . org_h($r['acc']) . '</td><td class="py-1 pr-4">' . org_h($r['mc']) . '</td><td class="py-1 text-gray-500">' . org_h($r['dc']) . '</td></tr>';
+            }
+            echo '</tbody></table>' . (count($view['mismatch']) > 200 ? '<p class="text-[11px] text-amber-700 mt-2">Showing the first 200.</p>' : '') . '</div></details>';
         }
 
         echo '<div class="overflow-x-auto border border-gray-200 rounded-2xl shadow-sm"><table class="min-w-full divide-y divide-gray-200 text-xs">';
@@ -550,8 +570,21 @@ if (!function_exists('get_recipients_by_account')) {
 
 // Shared form fields for the Add / Edit modals ($p = id prefix: 'add_' or 'edit_')
 if (!function_exists('render_mapping_fields')) {
+    // Dropdown of the existing values (one spelling each) + "Add new". The real value lives in a hidden input.
+    function org_field_select($name, $id, array $options, $none_label = '-- None --')
+    {
+        $cls = 'w-full px-3 py-2 bg-white border border-gray-300 rounded-xl text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500';
+        $h = '<div class="orgfield" data-id="' . $id . '"><select class="' . $cls . '" onchange="orgSelChange(this)"><option value="">' . htmlspecialchars($none_label) . '</option>';
+        foreach ($options as $o) { $h .= '<option value="' . htmlspecialchars($o, ENT_QUOTES) . '">' . htmlspecialchars($o) . '</option>'; }
+        $h .= '<option value="__new__">+ Add new...</option></select>'
+            . '<input type="text" class="orgnew hidden mt-1 ' . $cls . '" placeholder="Type the new value" oninput="orgNewInput(this)">'
+            . '<input type="hidden" name="' . $name . '" id="' . $id . '"></div>';
+        return $h;
+    }
+
     function render_mapping_fields($p)
     {
+        global $org_opts;
         $inp = 'w-full px-3 py-2 bg-white border border-gray-300 rounded-xl text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500';
         $lbl = 'block text-xs font-semibold text-gray-600 mb-1';
         $field = function ($name, $label, $type = 'text', $ph = '', $req = false, $span = false, $list = '') use ($p, $inp, $lbl) {
@@ -567,14 +600,14 @@ if (!function_exists('render_mapping_fields')) {
         echo $field('employee_id', 'Employee ID', 'text', 'e.g. EMP12345');
         echo $field('email_address', 'Employee Email', 'email', 'client@company.com');
         echo $field('mobile_number', 'Mobile Number', 'text', '09123456789');
-        echo $field('account_type', 'Account Type', 'text', 'e.g. Corporate, Retail', false, false, 'dl_account_type');
+        echo '<div><label class="' . $lbl . '">Account Type</label>' . org_field_select('account_type', $p . 'account_type', $org_opts['account_type']) . '</div>';
         echo '<div><label class="' . $lbl . '" for="' . $p . 'employee_status">Employee Status</label>'
            . '<select name="employee_status" id="' . $p . 'employee_status" class="' . $inp . '">'
            . '<option value="active">Active</option><option value="resigned">Resigned</option></select></div>';
         echo '<div class="sm:col-span-2 text-[11px] font-bold text-gray-400 uppercase tracking-wider pt-1">Company, Group &amp; Department</div>';
-        echo $field('company', 'Company', 'text', 'e.g. BOUNTY AGRO VENTURES', false, false, 'dl_company');
-        echo $field('group_name', 'Group', 'text', 'e.g. AGRIBUSINESS', false, false, 'dl_group');
-        echo $field('department', 'Department', 'text', 'e.g. FEEDMILL COMMERCIAL', false, true, 'dl_department');
+        echo '<div class="sm:col-span-2"><label class="' . $lbl . '">Company</label>' . org_field_select('company', $p . 'company', $org_opts['company']) . '</div>';
+        echo '<div><label class="' . $lbl . '">Group</label>' . org_field_select('group_name', $p . 'group_name', $org_opts['group_name']) . '</div>';
+        echo '<div><label class="' . $lbl . '">Department</label>' . org_field_select('department', $p . 'department', $org_opts['department']) . '</div>';
         echo '<div class="sm:col-span-2 text-[11px] font-bold text-gray-400 uppercase tracking-wider pt-1">CC</div>';
         echo $field('other_cc', 'Other Personnel (CC)', 'text', 'comma or ; separated emails', false, true);
         echo '<p class="sm:col-span-2 text-[11px] text-gray-500 bg-blue-50 border border-blue-100 rounded-xl px-3 py-2">'
@@ -697,6 +730,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!in_array($vals['employee_status'], ['active', 'resigned'], true)) {
             $vals['employee_status'] = 'active';
         }
+        foreach (['account_type', 'company', 'group_name', 'department'] as $cf) { $vals[$cf] = org_canonical($db_connection, $cf, $vals[$cf]); }
         $vals['other_cc'] = implode('; ', split_emails($vals['other_cc']));
 
         $bad_email = '';
@@ -779,15 +813,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                     WHERE ae.mobile_number IS NULL OR ae.mobile_number = ''";
                 $db_connection->exec($sqlUpdateMobiles);
 
-                // 4. Fill empty Company from debit_memos.company
+                // 4. Company: take it from the latest debit memo of the account (only where the mapping has none).
+                //    It is written with the SAME spelling as the rest of the mapping (no upper / lower case variants).
+                $coFilled = 0;
                 try {
-                    $db_connection->exec("UPDATE account_emails ae
-                        JOIN (SELECT TRIM(account_number) AS acc, MAX(TRIM(company)) AS company FROM debit_memos
-                              WHERE company IS NOT NULL AND TRIM(company) <> '' GROUP BY TRIM(account_number)) dm ON TRIM(ae.account_number) = dm.acc
-                        SET ae.company = dm.company WHERE ae.company IS NULL OR TRIM(ae.company) = ''");
-                } catch (Exception $e) { /* company is optional */ }
+                    org_canon_lists($db_connection, true);
+                    $emptyCo = $db_connection->query("SELECT ae.id,
+                            (SELECT NULLIF(TRIM(d.company), '') FROM debit_memos d
+                             WHERE TRIM(d.account_number) = TRIM(ae.account_number) AND NULLIF(TRIM(d.company), '') IS NOT NULL
+                             ORDER BY d.dm_id DESC LIMIT 1) AS dmc
+                        FROM account_emails ae
+                        WHERE ae.company IS NULL OR TRIM(ae.company) = ''")->fetchAll(PDO::FETCH_ASSOC);
+                    $upCo = $db_connection->prepare("UPDATE account_emails SET company = ? WHERE id = ?");
+                    foreach ($emptyCo as $r) {
+                        if ($r['dmc'] === null || $r['dmc'] === '') continue;
+                        $upCo->execute([org_canonical($db_connection, 'company', $r['dmc']), $r['id']]);
+                        $coFilled++;
+                    }
+                } catch (Exception $e) { /* company column not available */ }
 
-                header("Location: " . strtok($_SERVER['PHP_SELF'], '?') . "?synced=" . intval($countAdded));
+                header("Location: " . strtok($_SERVER['PHP_SELF'], '?') . "?synced=" . intval($countAdded) . "&co=" . intval($coFilled));
                 exit;
             } catch (Exception $e) {
                 $error_message = "Error syncing accounts, names, and mobile numbers: " . $e->getMessage();
@@ -800,6 +845,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         foreach ($bulk_fields as $f) {
             $bvals[$f] = trim($_POST[$f] ?? '');
         }
+        foreach (['account_type', 'company', 'group_name', 'department'] as $cf) { $bvals[$cf] = org_canonical($db_connection, $cf, $bvals[$cf]); }
         if (!in_array($bvals['employee_status'], ['active', 'resigned'], true)) {
             $bvals['employee_status'] = '';
         }
@@ -876,6 +922,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 exit;
             } catch (Exception $e) {
                 $error_message = "Error in bulk assign: " . $e->getMessage();
+            }
+        }
+    } elseif ($action === 'normalize_values') {
+        // merge the same value written in different letter case / spacing into one spelling
+        if ($db_connection) {
+            try {
+                $lists = org_canon_lists($db_connection, true);
+                $changed = 0;
+                foreach (['account_type', 'company', 'group_name', 'department'] as $nf) {
+                    $q = $db_connection->query("SELECT MIN(TRIM(`$nf`)) AS v FROM account_emails WHERE `$nf` IS NOT NULL AND TRIM(`$nf`) <> '' GROUP BY BINARY TRIM(`$nf`)");
+                    $up = $db_connection->prepare("UPDATE account_emails SET `$nf` = ? WHERE BINARY TRIM(`$nf`) = BINARY ?");
+                    foreach ($q->fetchAll(PDO::FETCH_COLUMN) as $v) {
+                        $canon = isset($lists[$nf][org_norm($v)]) ? $lists[$nf][org_norm($v)] : null;
+                        if ($canon !== null && $canon !== $v) { $up->execute([$canon, $v]); $changed += $up->rowCount(); }
+                    }
+                }
+                header("Location: " . strtok($_SERVER['PHP_SELF'], '?') . "?normalized=" . intval($changed));
+                exit;
+            } catch (Throwable $e) {
+                $error_message = "Error fixing the spelling: " . $e->getMessage();
             }
         }
     } elseif ($action === 'save_org_contacts') {
@@ -1077,6 +1143,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     foreach ($data_fields as $f) {
                         if (!isset($colIndex[$f])) continue;
                         $v = trim((string)($data[$colIndex[$f]] ?? ''));
+                        if (in_array($f, ['account_type', 'company', 'group_name', 'department'], true)) { $v = org_canonical($db_connection, $f, $v); }   // same spelling as the rest
                         if ($v !== '') $vals[$f] = $v;
                     }
                     if (isset($vals['employee_status'])) {
@@ -1234,22 +1301,10 @@ ob_start();
 <?php org_render_tabs($tab); ?>
 <?php if ($tab === 'accounts'): ?>
 <?php
-// suggestions for Company / Group / Department inputs (free text is still allowed)
-$org_pick = ['account_type' => [], 'company' => [], 'group_name' => [], 'department' => []];
+// dropdown values: one spelling per value (Company / Group / Department / Account Type)
+$org_opts = ['account_type' => [], 'company' => [], 'group_name' => [], 'department' => []];
 if ($db_connection) {
-    foreach ($org_pick as $col => $_) {
-        try {
-            $org_pick[$col] = $db_connection->query("SELECT DISTINCT TRIM({$col}) FROM account_emails WHERE {$col} IS NOT NULL AND TRIM({$col}) <> '' ORDER BY 1 LIMIT 1500")->fetchAll(PDO::FETCH_COLUMN);
-        } catch (Exception $e) {}
-    }
-}
-foreach (['Corporate', 'Retail'] as $dt) {   // default suggestions, free text is still allowed
-    if (!in_array($dt, $org_pick['account_type'], true)) $org_pick['account_type'][] = $dt;
-}
-foreach (['account_type' => 'dl_account_type', 'company' => 'dl_company', 'group_name' => 'dl_group', 'department' => 'dl_department'] as $col => $dl) {
-    echo '<datalist id="' . $dl . '">';
-    foreach ($org_pick[$col] as $v) { echo '<option value="' . htmlspecialchars($v) . '">'; }
-    echo '</datalist>';
+    foreach ($org_opts as $col => $_) { $org_opts[$col] = org_field_options($db_connection, $col); }
 }
 ?>
 <!-- ACCOUNT MAPPING VIEW CONTAINER -->
@@ -1272,6 +1327,14 @@ foreach (['account_type' => 'dl_account_type', 'company' => 'dl_company', 'group
                 <input type="hidden" name="action" value="sync_accounts">
                 <button type="submit" class="bg-indigo-600 hover:bg-indigo-700 text-white font-medium py-2 px-3.5 rounded-xl text-xs transition shadow-sm flex items-center gap-1.5">
                     🔄 Sync Accounts
+                </button>
+            </form>
+
+            <!-- Fix Spelling Button -->
+            <form method="POST" action="" onsubmit="return confirm('Merge the same Company / Group / Department / Account Type that are written in different letter case or spacing into ONE spelling (the most used one)?');">
+                <input type="hidden" name="action" value="normalize_values">
+                <button type="submit" class="bg-teal-600 hover:bg-teal-700 text-white font-medium py-2 px-3.5 rounded-xl text-xs transition shadow-sm flex items-center gap-1.5" title="Merge same values written in different upper / lower case">
+                    ✨ Fix Spelling
                 </button>
             </form>
 
@@ -1310,9 +1373,13 @@ foreach (['account_type' => 'dl_account_type', 'company' => 'dl_company', 'group
         <div class="mb-4 p-4 bg-yellow-50 border border-yellow-200 text-yellow-700 rounded-xl text-sm">
             Account mapping deleted successfully!
         </div>
+    <?php elseif (isset($_GET['normalized'])): ?>
+        <div class="mb-4 p-4 bg-teal-50 border border-teal-200 text-teal-700 rounded-xl text-sm">
+            Spelling fixed: <strong><?php echo intval($_GET['normalized']); ?></strong> value(s) were merged into one spelling.
+        </div>
     <?php elseif (isset($_GET['synced'])): ?>
         <div class="mb-4 p-4 bg-blue-50 border border-blue-200 text-blue-700 rounded-xl text-sm">
-            Successfully synced <strong><?php echo intval($_GET['synced']); ?></strong> new account(s), updated full names and mobile numbers!
+            Successfully synced <strong><?php echo intval($_GET['synced']); ?></strong> new account(s), updated full names and mobile numbers<?php if (isset($_GET['co'])): ?>, and filled the Company of <strong><?php echo intval($_GET['co']); ?></strong> account(s) from the debit memos<?php endif; ?>!
         </div>
     <?php elseif (isset($_GET['bulk'])): ?>
         <div class="mb-4 p-4 bg-green-50 border border-green-200 text-green-700 rounded-xl text-sm">
@@ -1565,13 +1632,13 @@ foreach (['account_type' => 'dl_account_type', 'company' => 'dl_company', 'group
             <p class="text-[11px] font-bold text-gray-400 uppercase tracking-wider mb-2">2. What to set? <span class="normal-case font-normal">(blank fields are left unchanged)</span></p>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
                 <div class="sm:col-span-2"><label class="block text-xs font-semibold text-gray-600 mb-1">Account Type</label>
-                    <input type="text" name="account_type" list="dl_account_type" autocomplete="off" placeholder="e.g. Corporate, Retail" class="w-full px-3 py-2 bg-white border border-gray-300 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-purple-500"></div>
+                    <?php echo org_field_select('account_type', 'bulk_account_type', $org_opts['account_type'], '-- No change --'); ?></div>
                 <div class="sm:col-span-2"><label class="block text-xs font-semibold text-gray-600 mb-1">Company</label>
-                    <input type="text" name="company" list="dl_company" autocomplete="off" class="w-full px-3 py-2 bg-white border border-gray-300 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-purple-500"></div>
+                    <?php echo org_field_select('company', 'bulk_company', $org_opts['company'], '-- No change --'); ?></div>
                 <div><label class="block text-xs font-semibold text-gray-600 mb-1">Group</label>
-                    <input type="text" name="group_name" list="dl_group" autocomplete="off" class="w-full px-3 py-2 bg-white border border-gray-300 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-purple-500"></div>
+                    <?php echo org_field_select('group_name', 'bulk_group_name', $org_opts['group_name'], '-- No change --'); ?></div>
                 <div><label class="block text-xs font-semibold text-gray-600 mb-1">Department</label>
-                    <input type="text" name="department" list="dl_department" autocomplete="off" class="w-full px-3 py-2 bg-white border border-gray-300 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-purple-500"></div>
+                    <?php echo org_field_select('department', 'bulk_department', $org_opts['department'], '-- No change --'); ?></div>
                 <div><label class="block text-xs font-semibold text-gray-600 mb-1">Employee Status</label>
                     <select name="employee_status" class="w-full px-3 py-2 bg-white border border-gray-300 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-purple-500">
                         <option value="">— no change —</option><option value="active">Active</option><option value="resigned">Resigned</option>
@@ -1644,7 +1711,32 @@ foreach (['account_type' => 'dl_account_type', 'company' => 'dl_company', 'group
 
 <!-- JAVASCRIPT FUNCTIONS FOR MODALS -->
 <script>
+// ---- dropdown + "Add new" fields (Account Type / Company / Group / Department) ----
+function orgSelChange(sel) {
+    var w = sel.closest('.orgfield'), h = w.querySelector('input[type=hidden]'), n = w.querySelector('.orgnew');
+    if (sel.value === '__new__') { n.classList.remove('hidden'); n.focus(); h.value = n.value.trim(); }
+    else { n.classList.add('hidden'); n.value = ''; h.value = sel.value; }
+}
+function orgNewInput(n) { n.closest('.orgfield').querySelector('input[type=hidden]').value = n.value.trim(); }
+function orgKey(v) { return String(v).toLowerCase().replace(/\s+/g, ' ').trim(); }
+function orgSyncField(w) {
+    var h = w.querySelector('input[type=hidden]'), sel = w.querySelector('select'), n = w.querySelector('.orgnew');
+    var v = (h.value || '').trim();
+    if (v === '') { sel.value = ''; n.classList.add('hidden'); n.value = ''; return; }
+    var found = null;
+    for (var i = 0; i < sel.options.length; i++) {
+        var o = sel.options[i].value;
+        if (o !== '' && o !== '__new__' && orgKey(o) === orgKey(v)) { found = o; break; }
+    }
+    if (found !== null) { sel.value = found; h.value = found; n.classList.add('hidden'); n.value = ''; }
+    else { sel.value = '__new__'; n.classList.remove('hidden'); n.value = v; }
+}
+function orgSyncAll(prefix) {
+    document.querySelectorAll('.orgfield[data-id^="' + prefix + '"]').forEach(orgSyncField);
+}
+
 function openAddModal() {
+    orgSyncAll('add_');
     document.getElementById('addModal').classList.remove('hidden');
 }
 function closeAddModal() {
@@ -1688,6 +1780,7 @@ function openBulkModal() {
     var pick = ids.length > 0 ? 'selected' : '<?php echo ($search_query !== '' || $status_filter !== '') ? 'filtered' : 'list'; ?>';
     document.querySelector('input[name="scope"][value="' + pick + '"]').checked = true;
     onScopeChange();
+    orgSyncAll('bulk_');
     document.getElementById('bulkModal').classList.remove('hidden');
 }
 function closeBulkModal() {
@@ -1710,6 +1803,7 @@ function openEditModal(row) {
         if (f === 'employee_status' && v === '') { v = 'active'; }
         document.getElementById('edit_' + f).value = v;
     });
+    orgSyncAll('edit_');
     document.getElementById('editModalTitle').innerText = 'Edit Account Mapping (ID: ' + row.id + ')';
     document.getElementById('editModal').classList.remove('hidden');
 }

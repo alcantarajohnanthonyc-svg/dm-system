@@ -264,22 +264,22 @@ function rp_masterfile_where(array $f) {
     if ($f['q'] !== '') {
         $like = '%' . $f['q'] . '%';
         $sb   = isset($f['mf_search_by']) ? $f['mf_search_by'] : 'all';
-        $map  = array('account_number' => 'dm.account_number', 'mobile_number' => 'dmi.mobile_number', 'company' => 'dm.company', 'assignee' => 'dm.assignee_name');
+        $map  = array('account_number' => 'dm.account_number', 'mobile_number' => 'dmi.mobile_number', 'company' => RP_MF_CO, 'assignee' => 'dm.assignee_name');
         if (isset($map[$sb])) {
             $w .= " AND " . $map[$sb] . " LIKE ?";
             $p[] = $like;
         } else {
-            $w .= " AND (dm.account_number LIKE ? OR dmi.mobile_number LIKE ? OR dm.company LIKE ? OR dm.assignee_name LIKE ?)";
+            $w .= " AND (dm.account_number LIKE ? OR dmi.mobile_number LIKE ? OR " . RP_MF_CO . " LIKE ? OR dm.assignee_name LIKE ?)";
             array_push($p, $like, $like, $like, $like);
         }
     }
     if ($f['carrier_name'] !== '') { $w .= " AND dmi.carrier_name = ?"; $p[] = $f['carrier_name']; }
-    if ($f['company'] !== '')      { $w .= " AND dm.company = ?";       $p[] = $f['company']; }
+    if ($f['company'] !== '')      { $w .= " AND " . RP_MF_CO . " = ?";  $p[] = $f['company']; }
     // Filters dropdown (several values allowed)
     $in = function ($vals) { return implode(',', array_fill(0, count($vals), '?')); };
     $lst = function ($k) use ($f) { return rp_rcp_arr(isset($f[$k]) ? $f[$k] : array()); };
     if ($v = $lst('mf_carriers'))  { $w .= " AND TRIM(dmi.carrier_name) IN (" . $in($v) . ")";  foreach ($v as $x) $p[] = $x; }
-    if ($v = $lst('mf_companies')) { $w .= " AND TRIM(dm.company) IN (" . $in($v) . ")";        foreach ($v as $x) $p[] = $x; }
+    if ($v = $lst('mf_companies')) { $w .= " AND " . RP_MF_CO . " IN (" . $in($v) . ")";         foreach ($v as $x) $p[] = $x; }
     if ($v = $lst('mf_assignees')) { $w .= " AND TRIM(dm.assignee_name) IN (" . $in($v) . ")";  foreach ($v as $x) $p[] = $x; }
     if ($v = $lst('mf_types'))     {   // Account Type comes from the Account Mapping
         $w .= " AND TRIM(dm.account_number) IN (SELECT TRIM(ae.account_number) FROM account_emails ae WHERE TRIM(ae.account_type) IN (" . $in($v) . "))";
@@ -661,7 +661,12 @@ $f = array(
 
 rp_rcp_handle_post($conn);
 
-$mf_cols = "dm.account_number, dm.company AS dm_company, dm.assignee_name, dmi.carrier_name, dmi.mobile_number,
+// COMPANY comes from the Account Mapping (master); the debit memo company is only the fallback
+$mf_has_co = false;
+try { $mf_has_co = (bool)$conn->query("SHOW COLUMNS FROM account_emails LIKE 'company'")->fetch(); } catch (Throwable $e) {}
+if (!defined('RP_MF_CO')) define('RP_MF_CO', $mf_has_co ? "COALESCE(aec.company, NULLIF(TRIM(dm.company), ''), '')" : "dm.company");
+$mf_join = $mf_has_co ? " LEFT JOIN (SELECT TRIM(account_number) AS acc, MAX(NULLIF(TRIM(company), '')) AS company FROM account_emails GROUP BY TRIM(account_number)) AS aec ON aec.acc = TRIM(dm.account_number)" : "";
+$mf_cols = "dm.account_number, " . RP_MF_CO . " AS dm_company, dm.assignee_name, dmi.carrier_name, dmi.mobile_number,
             dmi.coverage_start, dmi.coverage_end, dmi.approved_plan, dmi.phone_amortization, dmi.debit_adj,
             dmi.credit_adj, dmi.other_charges, dmi.local_call_text, dmi.ndd_charges, dmi.idd_charges,
             dmi.roaming_charges, dmi.sms_charges, dmi.gprs_charges, dmi.wiz_usage, dmi.loading_charges,
@@ -674,7 +679,7 @@ try {
 } catch (Throwable $e) { $dmi_cols_present = array(); }
 $mf_cols .= isset($dmi_cols_present['add_ons']) ? ", dmi.add_ons" : ", 0 AS add_ons";
 $mf_cols .= isset($dmi_cols_present['final_dm']) ? ", dmi.final_dm" : ", NULL AS final_dm";
-$mf_from = "FROM `debit_memo_items` AS dmi INNER JOIN debit_memos AS dm ON dm.dm_id = dmi.dm_id WHERE 1=1";
+$mf_from = "FROM `debit_memo_items` AS dmi INNER JOIN debit_memos AS dm ON dm.dm_id = dmi.dm_id" . $mf_join . " WHERE 1=1";
 
 $mf_num_cols = array(
     array('Approved Plan', '#93C47D', 'approved_plan'),
@@ -743,7 +748,16 @@ $counts = array('masterfile' => null, 'soa' => null, 'email' => null, 'recipient
 
 try {
     if ($report === 'masterfile') {
-        $opt['companies'] = rp_col($conn, "SELECT DISTINCT company FROM debit_memos WHERE company IS NOT NULL AND company != '' ORDER BY company ASC");
+        // companies as the reports use them: Account Mapping first, the debit memo company only when the account has none
+        try {
+            $opt['companies'] = rp_col($conn, "SELECT c FROM (
+                    SELECT DISTINCT COALESCE(aec.company, NULLIF(TRIM(dm.company), '')) AS c
+                    FROM debit_memos dm
+                    LEFT JOIN (SELECT TRIM(account_number) AS acc, MAX(NULLIF(TRIM(company), '')) AS company FROM account_emails GROUP BY TRIM(account_number)) aec ON aec.acc = TRIM(dm.account_number)
+                ) x WHERE c IS NOT NULL AND c <> '' ORDER BY c ASC");
+        } catch (Throwable $e) {
+            $opt['companies'] = rp_col($conn, "SELECT DISTINCT company FROM debit_memos WHERE company IS NOT NULL AND company != '' ORDER BY company ASC");
+        }
         $opt['carriers']  = rp_col($conn, "SELECT DISTINCT carrier_name FROM debit_memo_items WHERE carrier_name IS NOT NULL AND carrier_name != '' ORDER BY carrier_name ASC");
         try {   // Account Type is set in Email Mapping (Accounts tab)
             $opt['account_types'] = rp_col($conn, "SELECT DISTINCT TRIM(account_type) AS t FROM account_emails WHERE account_type IS NOT NULL AND TRIM(account_type) != '' ORDER BY t ASC");
@@ -756,8 +770,11 @@ try {
         $opt['departments'] = rp_col($conn, "SELECT DISTINCT department FROM account_emails WHERE department IS NOT NULL AND department != '' ORDER BY department ASC");
         // companies from the account mapping (Accounts tab) + the debit memos
         try {
-            $opt['companies'] = rp_col($conn, "SELECT c FROM (SELECT TRIM(company) AS c FROM account_emails WHERE company IS NOT NULL AND TRIM(company) != ''
-                                                              UNION SELECT TRIM(company) AS c FROM debit_memos WHERE company IS NOT NULL AND TRIM(company) != '') x ORDER BY c ASC");
+            $opt['companies'] = rp_col($conn, "SELECT c FROM (
+                    SELECT DISTINCT COALESCE(aec.company, NULLIF(TRIM(dm.company), '')) AS c
+                    FROM debit_memos dm
+                    LEFT JOIN (SELECT TRIM(account_number) AS acc, MAX(NULLIF(TRIM(company), '')) AS company FROM account_emails GROUP BY TRIM(account_number)) aec ON aec.acc = TRIM(dm.account_number)
+                ) x WHERE c IS NOT NULL AND c <> '' ORDER BY c ASC");
         } catch (Throwable $e) {   // account_emails.company not created yet (open Email Mapping once)
             $opt['companies'] = rp_col($conn, "SELECT DISTINCT TRIM(company) AS c FROM debit_memos WHERE company IS NOT NULL AND TRIM(company) != '' ORDER BY c ASC");
         }
